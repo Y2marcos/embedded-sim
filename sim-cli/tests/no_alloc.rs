@@ -1,0 +1,47 @@
+#![allow(unsafe_code)] // a counting #[global_allocator] needs unsafe impl GlobalAlloc
+//! Constraint check: the execution hot loop (`Cpu::step` + `SystemBus`
+//! read/write + device ticks) performs zero heap allocations.
+//!
+//! This file holds a single test because the counting allocator is global.
+
+use sim_cli::load_elf;
+use sim_core::RunExit;
+use sim_peripherals::{Board, BoardConfig};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+struct Counting;
+static ALLOCS: AtomicUsize = AtomicUsize::new(0);
+
+// Forwards to the system allocator and counts calls.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOCS.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: same contract as the caller's.
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: same contract as the caller's.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        ALLOCS.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: same contract as the caller's.
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static GLOBAL: Counting = Counting;
+
+#[test]
+fn hot_loop_does_not_allocate() {
+    let mut m = Board::build(BoardConfig::default()).expect("board");
+    load_elf(&mut m, include_bytes!("fixtures/hello_c.elf")).expect("load");
+    let before = ALLOCS.load(Ordering::Relaxed);
+    let exit = m.run(1_000_000);
+    let after = ALLOCS.load(Ordering::Relaxed);
+    assert!(matches!(exit, RunExit::WfiHalt { .. }), "{exit:?}");
+    assert!(m.cpu.csrs.minstret > 4_000);
+    assert_eq!(after - before, 0, "allocations during Machine::run");
+}

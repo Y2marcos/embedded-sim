@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = ["sim-core", "sim-peripherals", "sim-debug", "sim-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+rust-version = "1.80"
+
+[workspace.dependencies]
+sim-core = { path = "sim-core", default-features = false }
+sim-peripherals = { path = "sim-peripherals" }
+sim-debug = { path = "sim-debug" }
+thiserror = { version = "2", default-features = false }
+object = { version = "0.41", default-features = false, features = ["read_core", "elf", "std"] }
+clap = { version = "4", features = ["derive"] }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "warn"
+
+[profile.release]
+debug = 1
+lto = "thin"

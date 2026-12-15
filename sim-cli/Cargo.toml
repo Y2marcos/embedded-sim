@@ -1,0 +1,26 @@
+[package]
+name = "sim-cli"
+description = "Command-line front end and ELF loader for the deterministic embedded simulator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "sim_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "embsim"
+path = "src/main.rs"
+
+[dependencies]
+sim-core = { workspace = true, features = ["std"] }
+sim-peripherals.workspace = true
+sim-debug.workspace = true
+thiserror = { workspace = true, features = ["std"] }
+object.workspace = true
+clap.workspace = true
+
+[lints]
+workspace = true
