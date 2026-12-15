@@ -391,7 +391,9 @@ impl BusDevice for Uart {
     }
 
     fn restore_state(&mut self, state: &dyn Any) {
-        let Some(s) = state.downcast_ref::<UartState>() else { return };
+        let Some(s) = state.downcast_ref::<UartState>() else {
+            return;
+        };
         self.ctrl = s.ctrl;
         self.bauddiv = s.bauddiv;
         self.sticky = s.sticky;

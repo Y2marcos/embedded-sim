@@ -11,7 +11,7 @@ image is bit-for-bit identical.
 | 1 | Workspace, RV32IMC decoder + decode cache, SystemBus, SRAM, UART0, ELF loader, CLI | done |
 | 2 | Event scheduler, CLINT, PLIC, WFI fast-forward, DMA, IWDG | done |
 | 3 | NOR flash physics, TOML fault injection | done |
-| 4 | CoW snapshots, reverse execution, GDB RSP server | planned |
+| 4 | CoW snapshots, deterministic replay, GDB RSP server with reverse execution | done |
 
 ## Workspace
 
@@ -19,7 +19,7 @@ image is bit-for-bit identical.
 |-------|----------|
 | `sim-core` | `Cpu` (RV32IMC, M-mode CSRs, precise traps and interrupts), `decode` (compressed instructions expanded to base ops), `DecodeCache` (halfword-indexed, range invalidation), `BusDevice` / `SystemBus`, `VirtualClock` (BinaryHeap event scheduler), `Machine` run loop with `wfi` fast-forward and cold reset. `no_std` + `alloc` with `--no-default-features` (builds for `riscv32imc-unknown-none-elf`). |
 | `sim-peripherals` | `Sram` (4 KiB dirty-page bitmap), `Uart` (16-byte FIFOs, baud timing, IRQ, scripted RX), `Clint`, `Plic`, `Dma` (4 channels, bus master, flow control), `Iwdg`, NOR `Flash` controller, `SysCtl` (reset cause), `faults` (TOML scripts + injector), reference `Board`. |
-| `sim-debug` | Placeholder for the Phase 4 GDB server. |
+| `sim-debug` | GDB remote serial protocol server: breakpoints, write watchpoints, registers and memory, single step, reverse step/continue, `monitor rewind`/`fault brownout`/`stats`. |
 | `sim-cli` | `embsim` binary, ELF loader (`object`), traced run loop. |
 
 ## Memory map
@@ -61,6 +61,27 @@ cargo run --release -p sim-cli -- run sim-cli/tests/fixtures/ota.elf \
 See `sim-peripherals/src/faults.rs` for the script format (brownout at a
 cycle or at a fraction of the Nth flash program/erase, bit flips at a cycle).
 
+Debugging with GDB (any RISC-V capable GDB, e.g. `gdb-multiarch`):
+
+```sh
+cargo run --release -p sim-cli -- run sim-cli/tests/fixtures/hello_c.elf --gdb --gdb-port 3333
+gdb-multiarch sim-cli/tests/fixtures/hello_c.elf \
+    -ex 'set architecture riscv:rv32' -ex 'target remote :3333'
+```
+
+Inside GDB, `break`, `watch`, `stepi`, `continue`, `reverse-stepi` and
+`reverse-continue` work as usual. Monitor commands:
+
+| Command | Effect |
+|---------|--------|
+| `monitor rewind <cycles>` | Go back that many virtual cycles (then `maint flush register-cache`). |
+| `monitor fault brownout` | Cut power now: flash operations abort, the board cold-resets. |
+| `monitor stats` | Cycles, timeline position, IPC, host MIPS, interrupt/exception/reset counters, snapshot memory. |
+
+The debugger records its own interventions (memory and register writes,
+brownouts) with their timeline position and replays them when you go back
+and forward again, so the replayed run is the one you saw.
+
 `firmware/` holds the test firmware sources; `firmware/build.sh` rebuilds the
 fixtures with clang + lld.
 
@@ -93,3 +114,15 @@ fixtures with clang + lld.
   cache.
 * **Timing model.** 1 cycle per instruction, 2 for loads/stores and taken
   branches/jumps, 3 for `mul*`, 34 for `div*`/`rem*`, 3 for trap entry/`mret`.
+* **Snapshots and replay.** RAM and flash are paged (4 KiB); a snapshot
+  holds the CPU, CSRs, scheduler and device registers plus a page table of
+  `Rc`-shared pages, so each new snapshot copies only the pages written
+  since the previous one. `SnapshotRing` takes one every 50k virtual cycles
+  (64 kept). Seeking to any step restores the nearest earlier snapshot and
+  re-executes; because nothing in the core reads host time, the result is
+  bit-for-bit identical (tested across flash operations, brownouts, watchdog
+  resets, nested interrupts and DMA). Reverse step/continue search backwards
+  segment by segment between snapshots.
+* **Breakpoints** are checked against the pc before each step rather than
+  patched into memory as `ebreak`, so they work in flash and never change
+  the firmware image or the decode cache.

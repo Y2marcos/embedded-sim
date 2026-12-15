@@ -1,10 +1,23 @@
-//! GDB Remote Serial Protocol server for the deterministic embedded simulator.
+//! GDB Remote Serial Protocol server with reverse execution.
 //!
-//! Phase 4 will implement the TCP RSP stub (`?`, `g/G`, `p/P`, `m/M`, `s`,
-//! `c`, `Z0/z0`, `Z2/z2`) and the `qRcmd` monitor commands (`rewind`,
-//! `fault brownout`, `stats`). This crate is a placeholder so the workspace
-//! layout is final from Phase 1.
+//! * [`rsp`]: packet framing.
+//! * [`debugger`]: breakpoints (`Z0`/`Z1`), write watchpoints (`Z2`),
+//!   registers (`g`/`G`/`p`/`P`), memory (`m`/`M`/`X`), `s`/`c`/`vCont`,
+//!   reverse step/continue (`bs`/`bc`) and `qRcmd` monitor commands
+//!   (`rewind <cycles>`, `fault brownout`, `stats`), on top of the
+//!   copy-on-write snapshot ring.
+//! * [`server`]: TCP transport with Ctrl-C handling.
+//!
+//! Breakpoints are checked by pc before each instruction rather than by
+//! patching `ebreak` into memory, so they work in flash and never disturb
+//! the firmware image.
 #![warn(missing_docs)]
+
+pub mod debugger;
+pub mod rsp;
+pub mod server;
+
+pub use debugger::{Debugger, Intervention, Response, Stop};
 
 /// Default TCP port for the GDB server.
 pub const DEFAULT_PORT: u16 = 3333;

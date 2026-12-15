@@ -201,7 +201,10 @@ impl DirtyPages {
     /// Tracker for `size` bytes in pages of `page_size` (a power of two).
     pub fn new(size: usize, page_size: usize) -> Self {
         let pages = size.div_ceil(page_size.max(1));
-        Self { bits: alloc::vec![0; pages.div_ceil(64)], shift: page_size.max(1).trailing_zeros() }
+        Self {
+            bits: alloc::vec![0; pages.div_ceil(64)],
+            shift: page_size.max(1).trailing_zeros(),
+        }
     }
 
     /// Mark bytes `[offset, offset + len)` dirty.
@@ -227,7 +230,9 @@ impl DirtyPages {
     /// Whether page `page` is dirty.
     #[inline]
     pub fn is_dirty(&self, page: usize) -> bool {
-        self.bits.get(page / 64).is_some_and(|w| w & (1 << (page % 64)) != 0)
+        self.bits
+            .get(page / 64)
+            .is_some_and(|w| w & (1 << (page % 64)) != 0)
     }
 
     /// Clear all bits.
@@ -346,7 +351,9 @@ pub struct BusState {
 
 impl core::fmt::Debug for BusState {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("BusState").field("cycles", &self.cycles).finish_non_exhaustive()
+        f.debug_struct("BusState")
+            .field("cycles", &self.cycles)
+            .finish_non_exhaustive()
     }
 }
 
@@ -721,7 +728,11 @@ impl SystemBus {
 
     /// Paged memory of device `index`, if it has any.
     pub fn paged_memory(&mut self, index: usize) -> Option<&mut dyn PagedMemory> {
-        self.regions.get_mut(index)?.device.as_mut()?.as_paged_memory()
+        self.regions
+            .get_mut(index)?
+            .device
+            .as_mut()?
+            .as_paged_memory()
     }
 
     /// Base address of device `index`.

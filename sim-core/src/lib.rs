@@ -27,8 +27,7 @@ pub mod trap;
 
 pub use bus::{
     AccessWidth, BusDevice, BusFault, BusMaster, DirtyPages, InterruptController, PagedMemory,
-    ResetCause, SystemBus,
-    SystemRequest,
+    ResetCause, SystemBus, SystemRequest,
 };
 pub use clock::{ClockHandle, VirtualClock};
 pub use cpu::{Cpu, StepOutcome};

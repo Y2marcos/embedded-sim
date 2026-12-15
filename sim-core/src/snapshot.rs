@@ -141,12 +141,18 @@ impl SnapshotRing {
             self.rebase(m, steps);
             return;
         }
-        let base = self.base.and_then(|b| self.ring.iter().find(|s| s.steps == b));
+        let base = self
+            .base
+            .and_then(|b| self.ring.iter().find(|s| s.steps == b));
         let mut memories = Vec::new();
         for idx in 0..m.bus.device_count() {
-            let Some(mem) = m.bus.paged_memory(idx) else { continue };
+            let Some(mem) = m.bus.paged_memory(idx) else {
+                continue;
+            };
             let ps = mem.page_size();
-            let prev = base.and_then(|b| b.memories.iter().find(|(i, _)| *i == idx)).map(|(_, t)| t);
+            let prev = base
+                .and_then(|b| b.memories.iter().find(|(i, _)| *i == idx))
+                .map(|(_, t)| t);
             let bytes = mem.bytes();
             let table: Vec<Rc<[u8]>> = bytes
                 .chunks(ps)
@@ -159,7 +165,12 @@ impl SnapshotRing {
             mem.clear_dirty();
             memories.push((idx, table));
         }
-        let snap = Snapshot { state: m.save_state(), steps, cycles: m.cycles(), memories };
+        let snap = Snapshot {
+            state: m.save_state(),
+            steps,
+            cycles: m.cycles(),
+            memories,
+        };
         let pos = self.ring.partition_point(|s| s.steps < steps);
         self.ring.insert(pos, snap);
         while self.ring.len() > self.capacity {
@@ -190,15 +201,20 @@ impl SnapshotRing {
 
     /// Restore the newest checkpoint at or before `steps`; returns its position.
     pub fn restore_before(&mut self, m: &mut Machine, steps: u64) -> Result<u64, SeekError> {
-        let idx = self
-            .ring
-            .iter()
-            .rposition(|s| s.steps <= steps)
-            .ok_or(SeekError::BeforeHistory { target: steps, oldest: self.ring.front().map(|s| s.steps) })?;
+        let idx =
+            self.ring
+                .iter()
+                .rposition(|s| s.steps <= steps)
+                .ok_or(SeekError::BeforeHistory {
+                    target: steps,
+                    oldest: self.ring.front().map(|s| s.steps),
+                })?;
         let snap = &self.ring[idx];
         for (dev, table) in &snap.memories {
             let base = m.bus.device_base(*dev).unwrap_or(0);
-            let Some(mem) = m.bus.paged_memory(*dev) else { continue };
+            let Some(mem) = m.bus.paged_memory(*dev) else {
+                continue;
+            };
             let ps = mem.page_size();
             let bytes = mem.bytes_mut();
             for (p, page) in table.iter().enumerate() {
@@ -210,7 +226,8 @@ impl SnapshotRing {
             }
             mem.clear_dirty();
             let len = (table.len() * ps) as u32;
-            m.bus.invalidate_code(base, base.wrapping_add(len.saturating_sub(1)));
+            m.bus
+                .invalidate_code(base, base.wrapping_add(len.saturating_sub(1)));
         }
         m.restore_state(&snap.state);
         let (s, c) = (snap.steps, snap.cycles);
@@ -229,7 +246,12 @@ impl SnapshotRing {
         steps: u64,
         mut after_step: impl FnMut(&mut Machine),
     ) -> Result<(), SeekError> {
-        if steps < m.steps() || self.ring.iter().any(|s| s.steps > m.steps() && s.steps <= steps) {
+        if steps < m.steps()
+            || self
+                .ring
+                .iter()
+                .any(|s| s.steps > m.steps() && s.steps <= steps)
+        {
             self.restore_before(m, steps)?;
         }
         while m.steps() < steps {
@@ -265,7 +287,10 @@ impl SnapshotRing {
     pub fn seek_cycle(&mut self, m: &mut Machine, cycle: u64) -> Result<(), SeekError> {
         if cycle < m.cycles() {
             let idx = self.ring.iter().rposition(|s| s.cycles <= cycle).ok_or(
-                SeekError::BeforeHistory { target: cycle, oldest: self.ring.front().map(|s| s.cycles) },
+                SeekError::BeforeHistory {
+                    target: cycle,
+                    oldest: self.ring.front().map(|s| s.cycles),
+                },
             )?;
             let steps = self.ring[idx].steps;
             self.restore_before(m, steps)?;

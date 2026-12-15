@@ -512,7 +512,9 @@ impl BusDevice for Flash {
     }
 
     fn restore_state(&mut self, state: &dyn Any) {
-        let Some(s) = state.downcast_ref::<CtlState>() else { return };
+        let Some(s) = state.downcast_ref::<CtlState>() else {
+            return;
+        };
         self.seed = s.seed;
         self.key_stage = s.key_stage;
         self.locked = s.locked;

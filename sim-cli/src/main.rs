@@ -2,7 +2,8 @@
 
 use clap::{Parser, Subcommand};
 use sim_cli::{load_elf, run};
-use sim_core::RunExit;
+use sim_core::{Machine, RunExit, SnapshotRing};
+use sim_debug::Debugger;
 use sim_peripherals::board::map::FAULT_BASE;
 use sim_peripherals::faults::FaultScript;
 use sim_peripherals::uart::StdoutBackend;
@@ -38,7 +39,8 @@ struct RunArgs {
     /// Print every executed instruction to stderr.
     #[arg(long)]
     trace: bool,
-    /// Wait for a GDB connection (Phase 4).
+    /// Serve the firmware to GDB (remote serial protocol, with reverse
+    /// execution) instead of running it.
     #[arg(long)]
     gdb: bool,
     /// GDB server port.
@@ -65,14 +67,6 @@ fn main() -> ExitCode {
 }
 
 fn run_cmd(args: RunArgs) -> Result<ExitCode, Box<dyn std::error::Error>> {
-    if args.gdb {
-        return Err(format!(
-            "--gdb (port {}) is not implemented yet; it arrives with the RSP server in Phase 4",
-            args.gdb_port
-        )
-        .into());
-    }
-
     let image =
         std::fs::read(&args.elf).map_err(|e| format!("cannot read {}: {e}", args.elf.display()))?;
     let mut machine = Board::build(BoardConfig {
@@ -95,6 +89,10 @@ fn run_cmd(args: RunArgs) -> Result<ExitCode, Box<dyn std::error::Error>> {
             path.display(),
             script.faults.len()
         );
+    }
+
+    if args.gdb {
+        return serve_gdb(machine, args.gdb_port);
     }
 
     // Host wall-clock time is only used here, for the MIPS report; it never
@@ -140,4 +138,27 @@ fn run_cmd(args: RunArgs) -> Result<ExitCode, Box<dyn std::error::Error>> {
         );
     }
     Ok(ExitCode::from(code))
+}
+
+/// Wait for one GDB client on 127.0.0.1:`port` and serve it until it
+/// detaches.
+fn serve_gdb(machine: Machine, port: u16) -> Result<ExitCode, Box<dyn std::error::Error>> {
+    let mut dbg = Debugger::new(
+        machine,
+        SnapshotRing::DEFAULT_INTERVAL,
+        SnapshotRing::DEFAULT_CAPACITY,
+    );
+    let listener = sim_debug::server::bind(("127.0.0.1", port))
+        .map_err(|e| format!("cannot listen on 127.0.0.1:{port}: {e}"))?;
+    eprintln!(
+        "[embsim] GDB server listening on {}; connect with: target remote :{port}",
+        listener.local_addr()?
+    );
+    sim_debug::server::serve(&listener, &mut dbg)?;
+    std::io::stdout().flush()?;
+    eprintln!(
+        "[embsim] GDB client detached at cycle {}",
+        dbg.machine.cycles()
+    );
+    Ok(ExitCode::SUCCESS)
 }

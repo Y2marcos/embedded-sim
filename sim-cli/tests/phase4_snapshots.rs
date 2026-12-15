@@ -24,7 +24,9 @@ struct Fingerprint {
 
 fn hash(bytes: &[u8]) -> u64 {
     // FNV-1a: enough to detect any divergence.
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+    })
 }
 
 fn fingerprint(m: &mut Machine) -> Fingerprint {
@@ -45,11 +47,17 @@ fn fingerprint(m: &mut Machine) -> Fingerprint {
 }
 
 fn boot(elf: &[u8], script: Option<&str>) -> Machine {
-    let mut m = Board::build(BoardConfig { capture_uart: true, ..Default::default() })
-        .expect("board");
+    let mut m = Board::build(BoardConfig {
+        capture_uart: true,
+        ..Default::default()
+    })
+    .expect("board");
     load_elf(&mut m, elf).expect("load");
     if let Some(s) = script {
-        FaultScript::from_toml(s).expect("script").install(&mut m, FAULT_BASE).expect("install");
+        FaultScript::from_toml(s)
+            .expect("script")
+            .install(&mut m, FAULT_BASE)
+            .expect("install");
     }
     m
 }
@@ -70,7 +78,12 @@ fn check_replay(mut m: Machine, total_steps: u64, every: u64) -> SnapshotRing {
     let end = fingerprint(&mut m);
     for mark in marks.iter().rev() {
         ring.seek(&mut m, mark.steps).expect("seek back");
-        assert_eq!(&fingerprint(&mut m), mark, "state after rewinding to step {}", mark.steps);
+        assert_eq!(
+            &fingerprint(&mut m),
+            mark,
+            "state after rewinding to step {}",
+            mark.steps
+        );
     }
     ring.seek(&mut m, total_steps).expect("seek forward");
     assert_eq!(fingerprint(&mut m), end, "replay to the end");
@@ -108,7 +121,11 @@ fn replay_through_nested_interrupts_and_fast_forward() {
 #[test]
 fn replay_through_dma_and_watchdog_reset() {
     check_replay(boot(include_bytes!("fixtures/dma.elf"), None), 4_100, 397);
-    check_replay(boot(include_bytes!("fixtures/watchdog.elf"), None), 2_300, 211);
+    check_replay(
+        boot(include_bytes!("fixtures/watchdog.elf"), None),
+        2_300,
+        211,
+    );
 }
 
 #[test]
@@ -136,7 +153,9 @@ fn seeking_before_the_oldest_snapshot_fails() {
     ring.run_steps(&mut m, 20_000);
     assert_eq!(ring.len(), 4);
     let oldest = ring.iter().next().map(|s| s.steps());
-    assert!(matches!(ring.seek(&mut m, 10), Err(SeekError::BeforeHistory { target: 10, oldest: o }) if o == oldest));
+    assert!(
+        matches!(ring.seek(&mut m, 10), Err(SeekError::BeforeHistory { target: 10, oldest: o }) if o == oldest)
+    );
 }
 
 #[test]
