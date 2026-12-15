@@ -8,6 +8,9 @@
 //! * [`iwdg::Iwdg`]: independent watchdog (cold reset).
 //! * [`flash::Flash`]: NOR flash array with program/erase controller.
 //! * [`sysctl::SysCtl`]: reset cause and software reset.
+//! * [`gpio::Gpio`], [`spi::Spi`], [`i2c::I2c`]: GPIO with edge interrupts,
+//!   SPI and I2C controllers with the [`sensors`] models attached.
+//! * [`mesh`]: several boards in lockstep with linked UARTs.
 //! * [`faults`]: TOML fault scripts and the fault injector.
 //! * [`board`]: the reference memory map.
 //!
@@ -35,11 +38,15 @@ pub mod clint;
 pub mod dma;
 pub mod faults;
 pub mod flash;
+pub mod gpio;
+pub mod i2c;
 pub mod iwdg;
 mod mem;
 pub mod mesh;
 pub mod plic;
 mod regs;
+pub mod sensors;
+pub mod spi;
 pub mod sram;
 pub mod sysctl;
 pub mod uart;
@@ -48,8 +55,11 @@ pub use board::{Board, BoardConfig};
 pub use clint::Clint;
 pub use dma::Dma;
 pub use flash::Flash;
+pub use gpio::Gpio;
+pub use i2c::I2c;
 pub use iwdg::Iwdg;
 pub use plic::Plic;
+pub use spi::Spi;
 pub use sram::Sram;
 pub use sysctl::SysCtl;
 pub use uart::{Uart, UartBackend};

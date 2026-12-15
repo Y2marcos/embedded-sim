@@ -65,6 +65,7 @@ fn hot_loop_does_not_allocate() {
         &include_bytes!("fixtures/watchdog.elf")[..],
         &include_bytes!("fixtures/atomics.elf")[..],
         &include_bytes!("fixtures/freertos.elf")[..],
+        &include_bytes!("fixtures/sensors.elf")[..],
     ] {
         let mut m = Board::build(BoardConfig::default()).expect("board");
         load_elf(&mut m, elf).expect("load");

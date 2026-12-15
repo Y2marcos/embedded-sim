@@ -10,14 +10,20 @@
 //! | UART0  | `0x4000_0000` | 4 KiB   | [`Uart`], PLIC source 1 |
 //! | DMA    | `0x4000_1000` | 4 KiB   | [`Dma`], PLIC source 2 |
 //! | IWDG   | `0x4000_2000` | 4 KiB   | [`Iwdg`] (cold reset) |
+//! | GPIO   | `0x4000_3000` | 4 KiB   | [`Gpio`], PLIC source 4 |
 //! | SYSCTL | `0x4000_4000` | 4 KiB   | [`SysCtl`] (reset cause, software reset) |
+//! | SPI0   | `0x4000_5000` | 4 KiB   | [`Spi`] + accelerometer, PLIC source 5 |
+//! | I2C0   | `0x4000_6000` | 4 KiB   | [`I2c`] + temperature sensor (`0x48`) + EEPROM (`0x50`), PLIC source 6 |
 //! | FAULT  | `0x4000_F000` | 4 KiB   | [`crate::faults::FaultInjector`], only when a fault script is installed |
 
 use crate::clint::Clint;
 use crate::dma::Dma;
 use crate::flash::{Flash, FlashTiming, CTRL_BLOCK_SIZE, SECTOR_SIZE};
+use crate::gpio::Gpio;
+use crate::i2c::I2c;
 use crate::iwdg::Iwdg;
 use crate::plic::Plic;
+use crate::spi::Spi;
 use crate::sram::Sram;
 use crate::sysctl::SysCtl;
 use crate::uart::{Uart, UartBackend};
@@ -32,6 +38,15 @@ pub mod map {
     pub const FLASH_SECTOR_SIZE: u32 = 4096;
     pub const FLASH_CTRL_BASE: u32 = FLASH_BASE + FLASH_SIZE;
     pub const FLASH_IRQ: u32 = 3;
+    pub const GPIO_BASE: u32 = 0x4000_3000;
+    pub const GPIO_SIZE: u32 = 0x1000;
+    pub const GPIO_IRQ: u32 = 4;
+    pub const SPI0_BASE: u32 = 0x4000_5000;
+    pub const SPI0_SIZE: u32 = 0x1000;
+    pub const SPI0_IRQ: u32 = 5;
+    pub const I2C0_BASE: u32 = 0x4000_6000;
+    pub const I2C0_SIZE: u32 = 0x1000;
+    pub const I2C0_IRQ: u32 = 6;
     pub const SYSCTL_BASE: u32 = 0x4000_4000;
     pub const SYSCTL_SIZE: u32 = 0x1000;
     pub const FAULT_BASE: u32 = 0x4000_F000;
@@ -111,6 +126,21 @@ impl Board {
             DMA_BASE,
             DMA_SIZE,
             Box::new(Dma::new(clock.clone(), DMA_IRQ)),
+        )?;
+        bus.map(
+            GPIO_BASE,
+            GPIO_SIZE,
+            Box::new(Gpio::new(clock.clone(), GPIO_IRQ)),
+        )?;
+        bus.map(
+            SPI0_BASE,
+            SPI0_SIZE,
+            Box::new(Spi::new(clock.clone(), SPI0_IRQ)),
+        )?;
+        bus.map(
+            I2C0_BASE,
+            I2C0_SIZE,
+            Box::new(I2c::new(clock.clone(), I2C0_IRQ)),
         )?;
         bus.map(IWDG_BASE, IWDG_SIZE, Box::new(Iwdg::new(clock)))?;
         bus.map(SYSCTL_BASE, SYSCTL_SIZE, Box::new(SysCtl::new()))?;

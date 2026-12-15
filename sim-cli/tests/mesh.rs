@@ -121,5 +121,8 @@ fn unanswered_ping_halts_instead_of_hanging() {
     assert!(r.cycles < 1_000_000, "{r:?}");
     assert!(r.exits.iter().all(|e| matches!(e, RunExit::WfiHalt { .. })));
     let out = text(&mut m, 0);
-    assert!(out.starts_with("ping 1\n") && !out.contains("bye"), "{out:?}");
+    assert!(
+        out.starts_with("ping 1\n") && !out.contains("bye"),
+        "{out:?}"
+    );
 }

@@ -50,6 +50,7 @@ fn traced_runs_match_untraced_runs() {
         fixture!("flash_exec"),
         fixture!("atomics"),
         fixture!("freertos"),
+        fixture!("sensors"),
     ] {
         let (r1, out1, stats1, trace) = go(elf, true);
         let (r2, out2, stats2, _) = go(elf, false);

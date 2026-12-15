@@ -105,6 +105,22 @@ struct RunArgs {
     /// run without its peer).
     #[arg(long, value_name = "FILE", conflicts_with_all = ["uart_socket", "uart_listen"])]
     uart_replay: Option<PathBuf>,
+    /// Drive a GPIO input: `PIN=LEVEL@CYCLE`, e.g. `1=1@50000` presses a
+    /// button on pin 1 at cycle 50000 (repeatable).
+    #[arg(long = "gpio", value_name = "PIN=LEVEL@CYCLE")]
+    gpio: Vec<String>,
+}
+
+fn parse_gpio(s: &str) -> Option<(u8, bool, u64)> {
+    let (pin, rest) = s.split_once('=')?;
+    let (level, at) = rest.split_once('@')?;
+    let pin: u8 = pin.trim().parse().ok().filter(|p| *p < 32)?;
+    let level = match level.trim() {
+        "0" | "low" => false,
+        "1" | "high" => true,
+        _ => return None,
+    };
+    Some((pin, level, at.trim().replace('_', "").parse().ok()?))
 }
 
 /// Sends UART0 output to the socket and mirrors it on stdout.
@@ -182,6 +198,14 @@ fn run_cmd(args: RunArgs) -> Result<ExitCode, Box<dyn std::error::Error>> {
             path.display(),
             script.faults.len()
         );
+    }
+
+    for g in &args.gpio {
+        let (pin, level, at) =
+            parse_gpio(g).ok_or_else(|| format!("bad --gpio {g:?}: expected PIN=LEVEL@CYCLE"))?;
+        if let Some(gpio) = machine.bus.device_mut::<sim_peripherals::Gpio>() {
+            gpio.schedule_input(at, pin, level);
+        }
     }
 
     if let Some(path) = &args.uart_replay {
