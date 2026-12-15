@@ -217,6 +217,13 @@ impl Machine {
 
         self.bus.sync_clock(self.cpu.cycles());
         let outcome = self.cpu.step(&mut self.bus);
+        self.complete(outcome, limit)
+    }
+
+    /// Bookkeeping after `Cpu::step`: counters, device settling and the
+    /// stall fast-forward.
+    #[inline]
+    fn complete(&mut self, outcome: StepOutcome, limit: u64) -> StepOutcome {
         match outcome {
             StepOutcome::Retired => self.stats.retired += 1,
             StepOutcome::Wfi => {
@@ -249,11 +256,40 @@ impl Machine {
         outcome
     }
 
+    /// Execute instructions back to back while no device needs attention:
+    /// nothing was accessed that must be ticked and no device event is due.
+    /// In that state [`Machine::step_until`]'s settle is a no-op, so this is
+    /// the same execution with less bookkeeping. Returns at the first step
+    /// that needs the full path, with that step's outcome.
+    #[inline]
+    fn burst(&mut self, limit: u64) -> StepOutcome {
+        let horizon = self.bus.next_event().map_or(limit, |e| e.min(limit));
+        loop {
+            self.steps += 1;
+            self.bus.sync_clock(self.cpu.cycles());
+            let outcome = self.cpu.step(&mut self.bus);
+            if outcome == StepOutcome::Retired
+                && self.cpu.cycles() < horizon
+                && !self.bus.needs_settle()
+            {
+                self.stats.retired += 1;
+                continue;
+            }
+            return self.complete(outcome, limit);
+        }
+    }
+
     /// Run until `max_cycles` total cycles have elapsed, the hart halts
     /// (asleep with nothing left that could wake it), or it locks up.
     pub fn run(&mut self, max_cycles: u64) -> RunExit {
         while self.cpu.cycles() < max_cycles {
-            match self.step_until(max_cycles) {
+            let fast = !self.sleeping && !self.bus.needs_settle();
+            let outcome = if fast {
+                self.burst(max_cycles)
+            } else {
+                self.step_until(max_cycles)
+            };
+            match outcome {
                 StepOutcome::Halted => return RunExit::WfiHalt { pc: self.cpu.pc },
                 StepOutcome::Lockup(cause) => {
                     return RunExit::Lockup {

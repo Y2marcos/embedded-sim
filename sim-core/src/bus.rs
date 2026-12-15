@@ -149,6 +149,17 @@ pub trait BusDevice {
         false
     }
 
+    /// Reads never change this device's state, IRQ line or schedule (plain
+    /// memory), so a read does not have to tick it. Default: `false`.
+    fn passive_reads(&self) -> bool {
+        false
+    }
+
+    /// Like [`BusDevice::passive_reads`], for writes.
+    fn passive_writes(&self) -> bool {
+        false
+    }
+
     /// Snapshot of the device's internal (non-bulk-memory) state, for
     /// checkpoints and reverse execution. Bulk memory is captured separately
     /// through [`BusDevice::as_paged_memory`]. Devices without state return
@@ -391,6 +402,12 @@ pub struct SystemBus {
     lines: u64,
     /// Inclusive byte range written since the last [`SystemBus::take_written_range`].
     written: Option<(u32, u32)>,
+    /// Devices whose reads / writes need no tick (bit = region index).
+    quiet_reads: u64,
+    quiet_writes: u64,
+    /// Result of the last full [`SystemBus::advance`], reused while nothing
+    /// was accessed and nothing is due (`None` = recompute).
+    cached: Option<(u32, u64)>,
 }
 
 impl Default for SystemBus {
@@ -412,6 +429,9 @@ impl SystemBus {
             busy: 0,
             lines: 0,
             written: None,
+            quiet_reads: 0,
+            quiet_writes: 0,
+            cached: None,
         }
     }
 
@@ -483,9 +503,18 @@ impl SystemBus {
     fn reindex(&mut self) {
         self.controllers = 0;
         self.masters = 0;
+        self.quiet_reads = 0;
+        self.quiet_writes = 0;
+        self.cached = None;
         self.clock.resize(self.regions.len());
         for (i, r) in self.regions.iter_mut().enumerate() {
             if let Some(d) = r.device.as_mut() {
+                if d.passive_reads() {
+                    self.quiet_reads |= 1 << i;
+                }
+                if d.passive_writes() {
+                    self.quiet_writes |= 1 << i;
+                }
                 if d.as_interrupt_controller().is_some() {
                     self.controllers |= 1 << i;
                 }
@@ -541,7 +570,7 @@ impl SystemBus {
     #[inline]
     pub fn read(&mut self, addr: u32, width: AccessWidth) -> Result<u32, BusFault> {
         let (i, off) = self.route(addr, width)?;
-        self.dirty |= 1 << i;
+        self.dirty |= (1 << i) & !self.quiet_reads;
         match self.regions[i].device.as_mut() {
             Some(d) => d.read(off, width).map(|v| v & width.mask()),
             None => Err(BusFault::UnmappedAddress(addr)),
@@ -552,7 +581,7 @@ impl SystemBus {
     #[inline]
     pub fn write(&mut self, addr: u32, width: AccessWidth, value: u32) -> Result<(), BusFault> {
         let (i, off) = self.route(addr, width)?;
-        self.dirty |= 1 << i;
+        self.dirty |= (1 << i) & !self.quiet_writes;
         match self.regions[i].device.as_mut() {
             Some(d) => {
                 let r = d.write(off, width, value & width.mask());
@@ -606,6 +635,14 @@ impl SystemBus {
         self.dirty != 0
     }
 
+    /// Whether the next [`SystemBus::advance`] has real work to do (a device
+    /// was accessed, or nothing has been computed yet). With `false` and no
+    /// deadline due, `advance` returns its cached result.
+    #[inline]
+    pub fn needs_settle(&self) -> bool {
+        self.dirty != 0 || self.cached.is_none()
+    }
+
     /// Earliest cycle at which some device has scheduled work.
     pub fn next_event(&mut self) -> Option<u64> {
         self.clock.next_deadline()
@@ -616,6 +653,17 @@ impl SystemBus {
     /// let the interrupt controllers produce `mip`.
     pub fn advance(&mut self, now: u64) -> Advance {
         self.clock.set_cycles(now);
+        // Fast path: nothing accessed, nothing due, so no line or `mip` can
+        // have changed since the last full pass.
+        if let Some((mip, lines)) = self.cached {
+            if self.dirty == 0 && self.clock.next_deadline().is_none_or(|d| d > now) {
+                return Advance {
+                    mip,
+                    lines,
+                    reset: None,
+                };
+            }
+        }
         let mut reset: Option<ResetCause> = None;
         // A bus master may touch other devices, which makes them dirty
         // again; a few passes always settle because masters only act when
@@ -658,6 +706,7 @@ impl SystemBus {
                 mip |= ic.mip();
             }
         }
+        self.cached = Some((mip, self.lines));
         Advance {
             mip,
             lines: self.lines,
@@ -723,6 +772,7 @@ impl SystemBus {
         self.dirty = s.dirty;
         self.busy = s.busy;
         self.lines = s.lines;
+        self.cached = None;
         self.written = s.written;
         self.clock.restore(s.cycles, &s.deadlines);
     }

@@ -80,6 +80,14 @@ impl BusDevice for Sram {
         "sram"
     }
 
+    fn passive_reads(&self) -> bool {
+        true
+    }
+
+    fn passive_writes(&self) -> bool {
+        true
+    }
+
     fn peek(&self, offset: u32) -> Option<u8> {
         self.mem.get(offset as usize).copied()
     }

@@ -446,6 +446,11 @@ impl BusDevice for Flash {
         (self.sr & sr::EOP != 0 && self.cr & cr::EOPIE != 0).then_some(self.irq)
     }
 
+    fn passive_reads(&self) -> bool {
+        // Array and register reads have no side effects on the controller.
+        true
+    }
+
     fn next_event(&self) -> Option<u64> {
         let f = self.op?;
         Some(match f.cut_at {
