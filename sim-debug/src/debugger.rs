@@ -9,8 +9,9 @@
 
 use crate::rsp::{hex, unhex};
 use sim_core::decode::reg_name;
+use sim_core::decode::DecodedOp;
 use sim_core::machine::MachineStats;
-use sim_core::{Machine, SnapshotRing, StepOutcome};
+use sim_core::{Cpu, Machine, SnapshotRing, StepOutcome};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
@@ -24,8 +25,13 @@ pub enum Stop {
     Step,
     /// Execution reached a breakpoint.
     Breakpoint,
-    /// A write hit a watchpoint at this address.
-    Watch(u32),
+    /// A watchpoint triggered.
+    Watch {
+        /// Kind of the watchpoint that triggered.
+        kind: WatchKind,
+        /// Address accessed (within the watched range).
+        addr: u32,
+    },
     /// The firmware halted (asleep with nothing left to wake it).
     Halted,
     /// The CPU locked up (fetch fault at the trap vector).
@@ -34,6 +40,83 @@ pub enum Stop {
     Interrupted,
     /// Reverse execution reached the start of recorded history.
     HistoryBegin,
+}
+
+/// What a watchpoint watches (GDB `Z2`, `Z3`, `Z4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchKind {
+    /// Writes (by the CPU or a DMA bus master).
+    Write,
+    /// CPU reads (loads, `lr.w`, the read half of AMOs).
+    Read,
+    /// Either.
+    Access,
+}
+
+/// A data access the next instruction would make.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DataAccess {
+    addr: u32,
+    len: u32,
+    read: bool,
+}
+
+/// Decode the instruction at pc and compute the address it would read, if
+/// it is a load or atomic (writes are observed through the bus write log).
+fn next_read(m: &mut Machine) -> Option<DataAccess> {
+    if m.is_sleeping() || m.cpu.pending_interrupt().is_some() {
+        return None;
+    }
+    let (op, _) = Cpu::peek_instruction(&mut m.bus, m.cpu.pc)?;
+    let (base, imm, len) = match op {
+        DecodedOp::Load { kind, rs1, imm, .. } => (rs1, imm, kind.width() as u32),
+        DecodedOp::LoadReserved { rs1, .. } | DecodedOp::Amo { rs1, .. } => (rs1, 0, 4),
+        _ => return None,
+    };
+    Some(DataAccess {
+        addr: m.cpu.reg(base).wrapping_add(imm as u32),
+        len,
+        read: true,
+    })
+}
+
+/// What a step did, for reverse searches.
+struct StepInfo {
+    prev_pc: u32,
+    prev_prog: u64,
+    read: Option<DataAccess>,
+    retired: bool,
+}
+
+fn overlaps(a: u32, alen: u32, b: u32, blen: u32) -> bool {
+    let (a_end, b_end) = (a.saturating_add(alen - 1), b.saturating_add(blen - 1));
+    a <= b_end && b <= a_end
+}
+
+/// The first watchpoint hit by a step that read `read` (if it retired) and
+/// wrote `written`, as `(kind, addr)`.
+fn find_hit(
+    watches: &[(u32, u32, WatchKind)],
+    read: Option<DataAccess>,
+    written: Option<(u32, u32)>,
+) -> Option<(WatchKind, u32)> {
+    watches.iter().find_map(|&(a, len, kind)| {
+        if kind != WatchKind::Read {
+            if let Some((lo, hi)) = written {
+                if overlaps(a, len, lo, hi - lo + 1) {
+                    return Some((kind, a.max(lo)));
+                }
+            }
+        }
+        if kind != WatchKind::Write {
+            if let Some(r) = read.filter(|r| r.read) {
+                if overlaps(a, len, r.addr, r.len) {
+                    return Some((kind, a.max(r.addr)));
+                }
+            }
+        }
+        None
+    })
 }
 
 /// A host action applied to the machine at a timeline position.
@@ -83,7 +166,7 @@ pub struct Debugger {
     pub machine: Machine,
     ring: SnapshotRing,
     breakpoints: BTreeSet<u32>,
-    watchpoints: Vec<(u32, u32)>,
+    watchpoints: Vec<(u32, u32, WatchKind)>,
     interventions: Vec<(u64, Intervention)>,
     last_stop: Stop,
     host_time: Duration,
@@ -200,7 +283,24 @@ impl Debugger {
 
     /// Add a write watchpoint over `[addr, addr + len)`.
     pub fn add_watchpoint(&mut self, addr: u32, len: u32) {
-        self.watchpoints.push((addr, len.max(1)));
+        self.add_watch(addr, len, WatchKind::Write);
+    }
+
+    /// Add a watchpoint of any kind over `[addr, addr + len)`.
+    pub fn add_watch(&mut self, addr: u32, len: u32, kind: WatchKind) {
+        self.watchpoints.push((addr, len.max(1), kind));
+    }
+
+    /// Remove a watchpoint; returns whether it existed.
+    pub fn remove_watch(&mut self, addr: u32, len: u32, kind: WatchKind) -> bool {
+        let key = (addr, len.max(1), kind);
+        match self.watchpoints.iter().position(|w| *w == key) {
+            Some(i) => {
+                self.watchpoints.remove(i);
+                true
+            }
+            None => false,
+        }
     }
 
     /// Record and apply a host intervention at the current position.
@@ -213,12 +313,10 @@ impl Debugger {
         self.ring.take(&mut self.machine);
     }
 
-    fn watch_hit(&self) -> Option<u32> {
-        let (lo, hi) = self.machine.bus.written_range()?;
-        self.watchpoints.iter().find_map(|&(a, len)| {
-            let end = a.saturating_add(len - 1);
-            (lo <= end && a <= hi).then_some(a.max(lo))
-        })
+    fn watch_hit(&self, read: Option<DataAccess>, retired: bool) -> Option<Stop> {
+        let read = read.filter(|_| retired);
+        find_hit(&self.watchpoints, read, self.machine.bus.written_range())
+            .map(|(kind, addr)| Stop::Watch { kind, addr })
     }
 
     /// Run forward: one instruction when `single`, otherwise until a
@@ -231,7 +329,14 @@ impl Debugger {
             let m = &mut self.machine;
             self.ring.maybe_take(m);
             let (prev_pc, prev_prog) = (m.cpu.pc, progress(&m.stats()));
+            let retired0 = m.stats().retired;
+            let read = if self.watchpoints.iter().any(|w| w.2 != WatchKind::Write) {
+                next_read(m)
+            } else {
+                None
+            };
             let out = m.step();
+            let retired = m.stats().retired != retired0;
             if self
                 .interventions
                 .last()
@@ -239,8 +344,8 @@ impl Debugger {
             {
                 apply_at(&self.interventions, m);
             }
-            if let Some(a) = self.watch_hit() {
-                break Stop::Watch(a);
+            if let Some(hit) = self.watch_hit(read, retired) {
+                break hit;
             }
             match out {
                 StepOutcome::Halted => break Stop::Halted,
@@ -274,12 +379,14 @@ impl Debugger {
             .is_ok()
     }
 
-    /// Latest position before `now` where `pred` holds after a step.
+    /// Latest position before `now` where `pred` reports a stop after a
+    /// step. `want_reads` decodes each instruction's read address first.
     fn search_back(
         &mut self,
         now: u64,
-        mut pred: impl FnMut(&Machine, u64, u32) -> bool,
-    ) -> Option<u64> {
+        want_reads: bool,
+        mut pred: impl FnMut(&Machine, &StepInfo) -> Option<Stop>,
+    ) -> Option<(u64, Stop)> {
         let positions: Vec<u64> = self
             .ring
             .positions()
@@ -292,18 +399,37 @@ impl Debugger {
                 continue;
             }
             // The checkpoint itself is a candidate (e.g. reverse-stepping
-            // onto position 0); "no progress yet" for edge predicates.
+            // onto position 0), as a step that made no progress.
             let mut found = None;
-            let (pc0, prog0) = (self.machine.cpu.pc, progress(&self.machine.stats()));
-            if self.machine.steps() < now && pred(&self.machine, prog0, pc0) {
-                found = Some(self.machine.steps());
+            let m = &self.machine;
+            let info = StepInfo {
+                prev_pc: m.cpu.pc,
+                prev_prog: progress(&m.stats()),
+                read: None,
+                retired: false,
+            };
+            if m.steps() < now {
+                if let Some(stop) = pred(m, &info) {
+                    found = Some((m.steps(), stop));
+                }
             }
             while self.machine.steps() < end {
-                let (prev_pc, prev_prog) = (self.machine.cpu.pc, progress(&self.machine.stats()));
-                self.machine.step();
-                apply_at(&self.interventions, &mut self.machine);
-                if self.machine.steps() < now && pred(&self.machine, prev_prog, prev_pc) {
-                    found = Some(self.machine.steps());
+                let m = &mut self.machine;
+                let read = if want_reads { next_read(m) } else { None };
+                let (prev_pc, prev_prog, retired0) =
+                    (m.cpu.pc, progress(&m.stats()), m.stats().retired);
+                m.step();
+                apply_at(&self.interventions, m);
+                let info = StepInfo {
+                    prev_pc,
+                    prev_prog,
+                    read,
+                    retired: m.stats().retired != retired0,
+                };
+                if m.steps() < now {
+                    if let Some(stop) = pred(m, &info) {
+                        found = Some((m.steps(), stop));
+                    }
                 }
             }
             if found.is_some() {
@@ -326,10 +452,12 @@ impl Debugger {
         let target = progress(&self.machine.stats()).checked_sub(1);
         let stop = match target {
             None => self.go_to_history_start(),
-            Some(t) => match self.search_back(now, |m, _, _| progress(&m.stats()) == t) {
-                Some(p) => {
+            Some(t) => match self.search_back(now, false, |m, _| {
+                (progress(&m.stats()) == t).then_some(Stop::Step)
+            }) {
+                Some((p, stop)) => {
                     self.seek(p);
-                    Stop::Step
+                    stop
                 }
                 None => self.go_to_history_start(),
             },
@@ -343,23 +471,22 @@ impl Debugger {
         let now = self.machine.steps();
         let bps = self.breakpoints.clone();
         let watches = self.watchpoints.clone();
-        let mut kind = Stop::Breakpoint;
-        let hit = self.search_back(now, |m, prev_prog, prev_pc| {
-            let progressed = progress(&m.stats()) != prev_prog || m.cpu.pc != prev_pc;
-            progressed && bps.contains(&m.cpu.pc)
-                || m.bus.written_range().is_some_and(|(lo, hi)| {
-                    watches
-                        .iter()
-                        .any(|&(a, l)| lo <= a.saturating_add(l - 1) && a <= hi)
-                })
+        let want_reads = watches.iter().any(|w| w.2 != WatchKind::Write);
+        let hit = self.search_back(now, want_reads, |m, info| {
+            let progressed = progress(&m.stats()) != info.prev_prog || m.cpu.pc != info.prev_pc;
+            if let Some((kind, addr)) = find_hit(
+                &watches,
+                info.read.filter(|_| info.retired),
+                m.bus.written_range(),
+            ) {
+                return Some(Stop::Watch { kind, addr });
+            }
+            (progressed && bps.contains(&m.cpu.pc)).then_some(Stop::Breakpoint)
         });
         let stop = match hit {
-            Some(p) => {
+            Some((p, stop)) => {
                 self.seek(p);
-                if let Some(a) = self.watch_hit() {
-                    kind = Stop::Watch(a);
-                }
-                kind
+                stop
             }
             None => self.go_to_history_start(),
         };
@@ -467,7 +594,14 @@ impl Debugger {
     fn stop_reply(&self, stop: Stop) -> Vec<u8> {
         match stop {
             Stop::Breakpoint => b"T05thread:01;swbreak:;".to_vec(),
-            Stop::Watch(a) => format!("T05thread:01;watch:{a:x};").into_bytes(),
+            Stop::Watch { kind, addr } => {
+                let k = match kind {
+                    WatchKind::Write => "watch",
+                    WatchKind::Read => "rwatch",
+                    WatchKind::Access => "awatch",
+                };
+                format!("T05thread:01;{k}:{addr:x};").into_bytes()
+            }
             Stop::HistoryBegin => b"T05thread:01;replaylog:begin;".to_vec(),
             Stop::Lockup => b"T0bthread:01;".to_vec(),
             Stop::Interrupted => b"T02thread:01;".to_vec(),
@@ -632,19 +766,20 @@ impl Debugger {
                         }
                         Response::one("OK")
                     }
-                    b"2" => {
+                    b"2" | b"3" | b"4" => {
+                        let kind = match kind {
+                            b"2" => WatchKind::Write,
+                            b"3" => WatchKind::Read,
+                            _ => WatchKind::Access,
+                        };
                         if insert {
-                            self.add_watchpoint(a, len);
-                        } else if let Some(i) = self
-                            .watchpoints
-                            .iter()
-                            .position(|&(wa, wl)| wa == a && wl == len.max(1))
-                        {
-                            self.watchpoints.remove(i);
+                            self.add_watch(a, len, kind);
+                        } else {
+                            self.remove_watch(a, len, kind);
                         }
                         Response::one("OK")
                     }
-                    _ => Response::one(""), // read/access watchpoints unsupported
+                    _ => Response::one(""),
                 }
             }
             b'H' | b'T' => Response::one("OK"),

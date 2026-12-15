@@ -1,7 +1,8 @@
 //! GDB Remote Serial Protocol server with reverse execution.
 //!
 //! * [`rsp`]: packet framing.
-//! * [`debugger`]: breakpoints (`Z0`/`Z1`), write watchpoints (`Z2`),
+//! * [`debugger`]: breakpoints (`Z0`/`Z1`), write/read/access watchpoints
+//!   (`Z2`/`Z3`/`Z4`),
 //!   registers (`g`/`G`/`p`/`P`), memory (`m`/`M`/`X`), `s`/`c`/`vCont`,
 //!   reverse step/continue (`bs`/`bc`) and `qRcmd` monitor commands
 //!   (`rewind <cycles>`, `fault brownout`, `stats`), on top of the
@@ -17,7 +18,7 @@ pub mod debugger;
 pub mod rsp;
 pub mod server;
 
-pub use debugger::{Debugger, Intervention, Response, Stop};
+pub use debugger::{Debugger, Intervention, Response, Stop, WatchKind};
 
 /// Default TCP port for the GDB server.
 pub const DEFAULT_PORT: u16 = 3333;

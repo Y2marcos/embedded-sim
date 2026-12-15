@@ -404,3 +404,61 @@ fn debugger_stop_kinds() {
     assert_eq!(d.reverse_continue(), Stop::HistoryBegin);
     assert_eq!(d.machine.steps(), 0);
 }
+
+#[test]
+fn read_and_access_watchpoints_forward_and_reverse() {
+    let mut d = debugger();
+    // `counter` (.data) is read exactly once, for the "mul=" line.
+    let counter = symbol("counter");
+    assert_eq!(send1(&mut d, &format!("Z3,{counter:x},4")), "OK");
+    assert_eq!(
+        send1(&mut d, "c"),
+        format!("T05thread:01;rwatch:{counter:x};")
+    );
+    // (The compiler hoists this load; it happens before any "mul=" output.)
+    let read_at = d.machine.cycles();
+    assert!(!uart_text(&mut d.machine).contains("mul="));
+    // No further reads: runs to the halt.
+    assert_eq!(
+        send(&mut d, "c").last().map(String::as_str),
+        Some("T05thread:01;")
+    );
+    // Reverse-continue finds the read again.
+    assert_eq!(
+        send1(&mut d, "bc"),
+        format!("T05thread:01;rwatch:{counter:x};")
+    );
+    assert_eq!(d.machine.cycles(), read_at);
+    assert_eq!(send1(&mut d, &format!("z3,{counter:x},4")), "OK");
+
+    // An access watchpoint on fib[30]: crt0 zeroing (write), the loop's
+    // store (write), and any read. Going back from the `counter` read finds
+    // the latest of those before it.
+    let slot = symbol("fib") + 30 * 4;
+    assert_eq!(send1(&mut d, &format!("Z4,{slot:x},4")), "OK");
+    assert_eq!(
+        send1(&mut d, "bc"),
+        format!("T05thread:01;awatch:{slot:x};")
+    );
+    let hits_back = d.machine.cycles();
+    assert!(hits_back < read_at);
+    assert_eq!(send1(&mut d, &format!("z4,{slot:x},4")), "OK");
+    // From the start, forward: every hit in order, then the halt.
+    let mut d = debugger();
+    send1(&mut d, &format!("Z4,{slot:x},4"));
+    let mut cycles = Vec::new();
+    loop {
+        let r = send(&mut d, "c").pop().expect("reply");
+        if r == "T05thread:01;" {
+            break;
+        }
+        assert_eq!(r, format!("T05thread:01;awatch:{slot:x};"));
+        cycles.push(d.machine.cycles());
+        assert!(cycles.len() < 10, "{cycles:?}");
+    }
+    assert!(cycles.len() >= 2, "zeroing + the loop's store: {cycles:?}");
+    assert!(cycles.windows(2).all(|w| w[0] < w[1]), "{cycles:?}");
+    assert!(cycles.contains(&hits_back), "{cycles:?} vs {hits_back}");
+    // Unknown watch kinds are reported as unsupported (empty reply).
+    assert_eq!(send1(&mut d, "Z9,0,4"), "");
+}
