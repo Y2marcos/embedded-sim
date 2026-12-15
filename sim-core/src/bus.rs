@@ -142,10 +142,97 @@ pub trait BusDevice {
         None
     }
 
+    /// Whether the device currently refuses all accesses (e.g. flash busy
+    /// programming). The CPU uses this to stall even when the instruction
+    /// would be served from its decode cache, as real hardware would.
+    fn is_busy(&self) -> bool {
+        false
+    }
+
+    /// Snapshot of the device's internal (non-bulk-memory) state, for
+    /// checkpoints and reverse execution. Bulk memory is captured separately
+    /// through [`BusDevice::as_paged_memory`]. Devices without state return
+    /// `None`. Must not include host-side sinks (output backends).
+    fn save_state(&self) -> Option<Box<dyn Any>> {
+        None
+    }
+
+    /// Restore a state produced by [`BusDevice::save_state`] of the same device.
+    fn restore_state(&mut self, state: &dyn Any) {
+        let _ = state;
+    }
+
+    /// Devices backed by a large byte array (SRAM, flash) expose it page by
+    /// page so snapshots can share unchanged pages (copy-on-write).
+    fn as_paged_memory(&mut self) -> Option<&mut dyn PagedMemory> {
+        None
+    }
+
     /// Board-level requests raised during the last tick (e.g. a watchdog
     /// asking for a cold reset).
     fn take_system_request(&mut self) -> Option<SystemRequest> {
         None
+    }
+}
+
+/// Page-granular access to a device's backing memory, with dirty tracking.
+pub trait PagedMemory {
+    /// Page size in bytes.
+    fn page_size(&self) -> usize;
+    /// Whole backing array.
+    fn bytes(&self) -> &[u8];
+    /// Whole backing array, for restore. Callers restore whole pages and
+    /// then call [`PagedMemory::clear_dirty`].
+    fn bytes_mut(&mut self) -> &mut [u8];
+    /// Whether page `page` changed since the last [`PagedMemory::clear_dirty`].
+    fn is_page_dirty(&self, page: usize) -> bool;
+    /// Forget all dirty bits.
+    fn clear_dirty(&mut self);
+}
+
+/// Dirty-page bitmap helper shared by memory devices.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DirtyPages {
+    bits: Vec<u64>,
+    shift: u32,
+}
+
+impl DirtyPages {
+    /// Tracker for `size` bytes in pages of `page_size` (a power of two).
+    pub fn new(size: usize, page_size: usize) -> Self {
+        let pages = size.div_ceil(page_size.max(1));
+        Self { bits: alloc::vec![0; pages.div_ceil(64)], shift: page_size.max(1).trailing_zeros() }
+    }
+
+    /// Mark bytes `[offset, offset + len)` dirty.
+    #[inline]
+    pub fn mark(&mut self, offset: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let first = offset >> self.shift;
+        let last = (offset + len - 1) >> self.shift;
+        for p in first..=last {
+            if let Some(w) = self.bits.get_mut(p / 64) {
+                *w |= 1 << (p % 64);
+            }
+        }
+    }
+
+    /// Mark everything dirty.
+    pub fn mark_all(&mut self) {
+        self.bits.iter_mut().for_each(|w| *w = u64::MAX);
+    }
+
+    /// Whether page `page` is dirty.
+    #[inline]
+    pub fn is_dirty(&self, page: usize) -> bool {
+        self.bits.get(page / 64).is_some_and(|w| w & (1 << (page % 64)) != 0)
+    }
+
+    /// Clear all bits.
+    pub fn clear(&mut self) {
+        self.bits.iter_mut().for_each(|w| *w = 0);
     }
 }
 
@@ -245,6 +332,24 @@ struct Region {
     irq: Option<u32>,
 }
 
+/// Scheduling and device state of a [`SystemBus`] (no bulk memory).
+pub struct BusState {
+    cycles: u64,
+    dirty: u64,
+    busy: u64,
+    lines: u64,
+    irqs: Vec<Option<u32>>,
+    deadlines: Vec<Option<u64>>,
+    written: Option<(u32, u32)>,
+    devices: Vec<Option<Box<dyn Any>>>,
+}
+
+impl core::fmt::Debug for BusState {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("BusState").field("cycles", &self.cycles).finish_non_exhaustive()
+    }
+}
+
 /// Result of [`SystemBus::advance`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Advance {
@@ -274,6 +379,8 @@ pub struct SystemBus {
     dirty: u64,
     controllers: u64,
     masters: u64,
+    /// Devices reporting [`BusDevice::is_busy`] (bit = region index).
+    busy: u64,
     lines: u64,
     /// Inclusive byte range written since the last [`SystemBus::take_written_range`].
     written: Option<(u32, u32)>,
@@ -295,6 +402,7 @@ impl SystemBus {
             dirty: 0,
             controllers: 0,
             masters: 0,
+            busy: 0,
             lines: 0,
             written: None,
         }
@@ -439,7 +547,13 @@ impl SystemBus {
         let (i, off) = self.route(addr, width)?;
         self.dirty |= 1 << i;
         match self.regions[i].device.as_mut() {
-            Some(d) => d.write(off, width, value & width.mask())?,
+            Some(d) => {
+                let r = d.write(off, width, value & width.mask());
+                if d.is_busy() {
+                    self.busy |= 1 << i;
+                }
+                r?
+            }
             None => return Err(BusFault::UnmappedAddress(addr)),
         }
         self.note_written(addr, addr + (width.bytes() - 1));
@@ -467,6 +581,16 @@ impl SystemBus {
     #[inline]
     pub fn sync_clock(&mut self, now: u64) {
         self.clock.set_cycles(now);
+    }
+
+    /// Whether an access to `addr` would be refused because its device is
+    /// busy. Constant time when nothing is busy.
+    #[inline]
+    pub fn is_stalled(&mut self, addr: u32) -> bool {
+        if self.busy == 0 {
+            return false;
+        }
+        self.find(addr).is_some_and(|i| self.busy & (1 << i) != 0)
     }
 
     /// Earliest cycle at which some device has scheduled work.
@@ -539,6 +663,11 @@ impl SystemBus {
         }
         let dev = self.regions[i].device.as_mut()?;
         let irq = dev.tick(now);
+        if dev.is_busy() {
+            self.busy |= 1 << i;
+        } else {
+            self.busy &= !(1 << i);
+        }
         let reset = dev.take_system_request().map(|SystemRequest::Reset(c)| c);
         let next = dev.next_event();
         let modified = dev.take_modified_range();
@@ -549,6 +678,67 @@ impl SystemBus {
             self.note_written(base.wrapping_add(lo), base.wrapping_add(hi));
         }
         reset
+    }
+
+    /// Capture scheduling state and every device's internal state.
+    pub fn save_state(&self) -> BusState {
+        BusState {
+            cycles: self.clock.cycles(),
+            dirty: self.dirty,
+            busy: self.busy,
+            lines: self.lines,
+            irqs: self.regions.iter().map(|r| r.irq).collect(),
+            deadlines: self.clock.deadlines().to_vec(),
+            written: self.written,
+            devices: self
+                .regions
+                .iter()
+                .map(|r| r.device.as_ref().and_then(|d| d.save_state()))
+                .collect(),
+        }
+    }
+
+    /// Restore a state captured by [`SystemBus::save_state`] on this bus
+    /// (same memory map). Bulk memory is restored separately.
+    pub fn restore_state(&mut self, s: &BusState) {
+        for (r, (irq, dev)) in self.regions.iter_mut().zip(s.irqs.iter().zip(&s.devices)) {
+            r.irq = *irq;
+            if let (Some(d), Some(state)) = (r.device.as_mut(), dev) {
+                d.restore_state(state.as_ref());
+            }
+        }
+        self.dirty = s.dirty;
+        self.busy = s.busy;
+        self.lines = s.lines;
+        self.written = s.written;
+        self.clock.restore(s.cycles, &s.deadlines);
+    }
+
+    /// Number of mapped devices (indices for [`SystemBus::paged_memory`]).
+    pub fn device_count(&self) -> usize {
+        self.regions.len()
+    }
+
+    /// Paged memory of device `index`, if it has any.
+    pub fn paged_memory(&mut self, index: usize) -> Option<&mut dyn PagedMemory> {
+        self.regions.get_mut(index)?.device.as_mut()?.as_paged_memory()
+    }
+
+    /// Base address of device `index`.
+    pub fn device_base(&self, index: usize) -> Option<u32> {
+        self.regions.get(index).map(|r| r.base)
+    }
+
+    /// Note that `[lo, hi]` changed behind the bus (e.g. a memory restore),
+    /// so the decode cache drops it.
+    pub fn invalidate_code(&mut self, lo: u32, hi: u32) {
+        self.note_written(lo, hi);
+    }
+
+    /// The address range written since the CPU last consumed it (without
+    /// consuming it). Debuggers use it for write watchpoints.
+    pub fn written_range(&self) -> Option<(u32, u32)> {
+        self.written
     }
 
     /// IRQ lines asserted at the last advance (bit `n` = IRQ id `n`).
@@ -632,6 +822,7 @@ impl SystemBus {
             r.irq = None;
         }
         self.lines = 0;
+        self.busy = 0;
         // Volatile memory was cleared behind the decode cache's back.
         self.written = Some((0, u32::MAX));
         self.reindex();

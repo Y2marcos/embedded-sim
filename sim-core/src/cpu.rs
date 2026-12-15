@@ -62,6 +62,16 @@ impl From<Exception> for Fault {
     }
 }
 
+/// Architectural state of a [`Cpu`] (the decode cache is not state).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CpuState {
+    regs: [u32; 32],
+    pc: u32,
+    csrs: Csrs,
+    reset_pc: u32,
+    cycles: u64,
+}
+
 /// An RV32IMC machine-mode-only hart.
 pub struct Cpu {
     regs: [u32; 32],
@@ -86,6 +96,27 @@ impl Cpu {
             cycles: 0,
             dcache: DecodeCache::new(),
         }
+    }
+
+    /// Capture architectural state.
+    pub fn save_state(&self) -> CpuState {
+        CpuState {
+            regs: self.regs,
+            pc: self.pc,
+            csrs: self.csrs.clone(),
+            reset_pc: self.reset_pc,
+            cycles: self.cycles,
+        }
+    }
+
+    /// Restore architectural state (and drop the decode cache).
+    pub fn restore_state(&mut self, s: &CpuState) {
+        self.regs = s.regs;
+        self.pc = s.pc;
+        self.csrs = s.csrs.clone();
+        self.reset_pc = s.reset_pc;
+        self.cycles = s.cycles;
+        self.dcache.flush();
     }
 
     /// Enable decode caching for code fetched from `[base, base + size)`.
@@ -175,6 +206,9 @@ impl Cpu {
         }
         let pc = self.pc;
         let entry = match self.dcache.get(pc) {
+            // A cached instruction still has to wait for a busy device
+            // (e.g. flash being programmed) behind its address.
+            Some(_) if bus.is_stalled(pc) => return self.fault(pc, Fault::Stall),
             Some(e) => e,
             None => match Self::fetch(bus, pc) {
                 Ok(e) => {

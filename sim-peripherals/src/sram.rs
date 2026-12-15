@@ -1,27 +1,25 @@
 //! SRAM with 4 KiB dirty-page tracking (feeds the Phase 4 CoW snapshot engine).
 
 use crate::mem;
-use sim_core::{AccessWidth, BusDevice, BusFault};
+use sim_core::{AccessWidth, BusDevice, BusFault, DirtyPages, PagedMemory};
 use std::any::Any;
 
 /// Page size used for dirty tracking.
 pub const PAGE_SIZE: u32 = 4096;
-const PAGE_SHIFT: u32 = PAGE_SIZE.trailing_zeros();
 
 /// Byte/halfword/word addressable SRAM.
 pub struct Sram {
     mem: Vec<u8>,
     /// One bit per 4 KiB page, set on any write since the last [`Sram::clear_dirty`].
-    dirty: Vec<u64>,
+    dirty: DirtyPages,
 }
 
 impl Sram {
     /// `size` bytes of zeroed SRAM.
     pub fn new(size: u32) -> Self {
-        let pages = size.div_ceil(PAGE_SIZE) as usize;
         Self {
             mem: vec![0; size as usize],
-            dirty: vec![0; pages.div_ceil(64)],
+            dirty: DirtyPages::new(size as usize, PAGE_SIZE as usize),
         }
     }
 
@@ -42,23 +40,12 @@ impl Sram {
 
     #[inline]
     fn mark(&mut self, offset: u32, len: u32) {
-        if len == 0 {
-            return;
-        }
-        let first = offset >> PAGE_SHIFT;
-        let last = (offset + len - 1) >> PAGE_SHIFT;
-        for p in first..=last {
-            if let Some(w) = self.dirty.get_mut((p / 64) as usize) {
-                *w |= 1 << (p % 64);
-            }
-        }
+        self.dirty.mark(offset as usize, len as usize);
     }
 
     /// Whether page `page` was written since the last clear.
     pub fn is_dirty(&self, page: usize) -> bool {
-        self.dirty
-            .get(page / 64)
-            .is_some_and(|w| w & (1 << (page % 64)) != 0)
+        self.dirty.is_dirty(page)
     }
 
     /// Indices of dirty pages, ascending.
@@ -68,7 +55,7 @@ impl Sram {
 
     /// Forget all dirty bits (called after a snapshot is taken).
     pub fn clear_dirty(&mut self) {
-        self.dirty.iter_mut().for_each(|w| *w = 0);
+        self.dirty.clear();
     }
 }
 
@@ -112,6 +99,28 @@ impl BusDevice for Sram {
 
     fn as_any_mut(&mut self) -> Option<&mut dyn Any> {
         Some(self)
+    }
+
+    fn as_paged_memory(&mut self) -> Option<&mut dyn PagedMemory> {
+        Some(self)
+    }
+}
+
+impl PagedMemory for Sram {
+    fn page_size(&self) -> usize {
+        PAGE_SIZE as usize
+    }
+    fn bytes(&self) -> &[u8] {
+        &self.mem
+    }
+    fn bytes_mut(&mut self) -> &mut [u8] {
+        &mut self.mem
+    }
+    fn is_page_dirty(&self, page: usize) -> bool {
+        self.dirty.is_dirty(page)
+    }
+    fn clear_dirty(&mut self) {
+        self.dirty.clear();
     }
 }
 

@@ -1,8 +1,8 @@
 //! A CPU wired to a system bus: the step/run loop, interrupt delivery,
 //! `wfi` fast-forwarding and cold reset.
 
-use crate::bus::{BusFault, ResetCause, SystemBus};
-use crate::cpu::{Cpu, StepOutcome};
+use crate::bus::{BusFault, BusState, ResetCause, SystemBus};
+use crate::cpu::{Cpu, CpuState, StepOutcome};
 use crate::trap::{interrupt, Exception};
 
 /// Why [`Machine::run`] returned.
@@ -53,6 +53,24 @@ pub struct MachineStats {
     pub watchdog_resets: u64,
 }
 
+/// Everything needed to resume a [`Machine`] except bulk memory pages
+/// (see [`crate::snapshot`]).
+#[derive(Debug)]
+pub struct MachineState {
+    cpu: CpuState,
+    bus: BusState,
+    sleeping: bool,
+    stats: MachineStats,
+    steps: u64,
+}
+
+impl MachineState {
+    /// Timeline position ([`Machine::steps`]) at capture.
+    pub fn steps(&self) -> u64 {
+        self.steps
+    }
+}
+
 /// CPU + bus.
 pub struct Machine {
     /// The hart.
@@ -61,6 +79,7 @@ pub struct Machine {
     pub bus: SystemBus,
     sleeping: bool,
     stats: MachineStats,
+    steps: u64,
 }
 
 impl Machine {
@@ -72,6 +91,7 @@ impl Machine {
             bus,
             sleeping: false,
             stats: MachineStats::default(),
+            steps: 0,
         };
         m.cpu.csrs.mip = a.mip;
         m
@@ -95,6 +115,32 @@ impl Machine {
     /// Counters.
     pub fn stats(&self) -> MachineStats {
         self.stats
+    }
+
+    /// Number of [`Machine::step`] calls so far: the timeline coordinate
+    /// used by snapshots and reverse execution.
+    pub fn steps(&self) -> u64 {
+        self.steps
+    }
+
+    /// Capture CPU, scheduling and device state (not bulk memory).
+    pub fn save_state(&self) -> MachineState {
+        MachineState {
+            cpu: self.cpu.save_state(),
+            bus: self.bus.save_state(),
+            sleeping: self.sleeping,
+            stats: self.stats,
+            steps: self.steps,
+        }
+    }
+
+    /// Restore a state captured by [`Machine::save_state`] on this machine.
+    pub fn restore_state(&mut self, s: &MachineState) {
+        self.cpu.restore_state(&s.cpu);
+        self.bus.restore_state(&s.bus);
+        self.sleeping = s.sleeping;
+        self.stats = s.stats;
+        self.steps = s.steps;
     }
 
     /// External cold reset (reset pin / host): see [`Machine::reset_with`].
@@ -144,6 +190,7 @@ impl Machine {
     /// Like [`Machine::step`], but a `wfi` fast-forward never jumps past
     /// `limit`.
     pub fn step_until(&mut self, limit: u64) -> StepOutcome {
+        self.steps += 1;
         if self.sleeping {
             if self.cpu.csrs.mip & self.cpu.csrs.mie != 0 {
                 // Wake up. With mstatus.MIE set the interrupt is taken below;

@@ -41,6 +41,7 @@ pub const SR_WDGRSTF: u32 = 1;
 const RESET_RLR: u32 = 0xFFF;
 
 /// Independent watchdog.
+#[derive(Clone)]
 pub struct Iwdg {
     clock: ClockHandle,
     running: bool,
@@ -184,6 +185,8 @@ impl BusDevice for Iwdg {
         self.sr = sr;
         self.fired = fired;
     }
+
+    whole_state!();
 
     fn as_any_mut(&mut self) -> Option<&mut dyn Any> {
         Some(self)

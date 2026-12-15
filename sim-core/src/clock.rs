@@ -2,8 +2,8 @@
 //!
 //! [`VirtualClock`] is the only notion of time in the simulator. It holds the
 //! current cycle and a [`BinaryHeap`] of future device events ordered by
-//! `(cycle, sequence)`, so ties are broken by scheduling order and every run
-//! is reproducible. Devices that need the current time between ticks (to
+//! `(cycle, device index)`, so ties are broken the same way in every run
+//! and after every snapshot restore. Devices that need the current time between ticks (to
 //! timestamp a register write, or to compute a free-running counter on read)
 //! hold a cheap [`ClockHandle`].
 //!
@@ -34,8 +34,11 @@ impl ClockHandle {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Entry {
     at: u64,
-    seq: u64,
+    /// Ties at the same cycle go to the lower device index. This order
+    /// depends only on the deadlines themselves, so a schedule rebuilt from
+    /// a snapshot behaves exactly like the original.
     device: usize,
+    seq: u64,
 }
 
 /// Cycle counter plus event scheduler.
@@ -187,13 +190,13 @@ mod tests {
     use alloc::vec;
 
     #[test]
-    fn orders_by_time_then_schedule_order() {
+    fn orders_by_time_then_device_index() {
         let mut c = VirtualClock::new();
         c.resize(4);
-        c.schedule(0, Some(50));
-        c.schedule(1, Some(10));
         c.schedule(2, Some(50));
         c.schedule(3, Some(10));
+        c.schedule(0, Some(50));
+        c.schedule(1, Some(10));
         assert_eq!(c.next_deadline(), Some(10));
         assert_eq!(c.pop_due(), None, "nothing due at cycle 0");
         c.set_cycles(60);

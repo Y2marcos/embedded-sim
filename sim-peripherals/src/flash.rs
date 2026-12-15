@@ -38,7 +38,10 @@
 
 use crate::mem;
 use crate::regs;
-use sim_core::{AccessWidth, BusDevice, BusFault, ClockHandle, ResetCause, SystemRequest};
+use sim_core::{
+    AccessWidth, BusDevice, BusFault, ClockHandle, DirtyPages, PagedMemory, ResetCause,
+    SystemRequest,
+};
 use std::any::Any;
 
 /// Default erase sector size.
@@ -160,9 +163,27 @@ pub struct FlashStats {
     pub busy_rejections: u64,
 }
 
+/// Controller state saved in snapshots (everything except the array).
+#[derive(Clone)]
+struct CtlState {
+    seed: u64,
+    key_stage: u8,
+    locked: bool,
+    cr: u32,
+    sr: u32,
+    ar: u32,
+    op: Option<InFlight>,
+    modified: Option<(u32, u32)>,
+    triggers: Vec<BrownoutTrigger>,
+    started: [u64; 2],
+    request: Option<SystemRequest>,
+    stats: FlashStats,
+}
+
 /// NOR flash array plus controller.
 pub struct Flash {
     mem: Vec<u8>,
+    dirty: DirtyPages,
     sector_size: u32,
     clock: ClockHandle,
     timing: FlashTiming,
@@ -192,6 +213,7 @@ impl Flash {
     ) -> Self {
         Self {
             mem: vec![0xFF; size as usize],
+            dirty: DirtyPages::new(size as usize, SECTOR_SIZE as usize),
             sector_size: sector_size.max(1),
             clock,
             timing,
@@ -242,6 +264,7 @@ impl Flash {
     }
 
     fn touched(&mut self, lo: u32, hi: u32) {
+        self.dirty.mark(lo as usize, (hi - lo + 1) as usize);
         self.modified = Some(match self.modified {
             Some((a, b)) => (a.min(lo), b.max(hi)),
             None => (lo, hi),
@@ -435,6 +458,10 @@ impl BusDevice for Flash {
         self.request.take()
     }
 
+    fn is_busy(&self) -> bool {
+        self.op.is_some()
+    }
+
     fn take_modified_range(&mut self) -> Option<(u32, u32)> {
         self.modified.take()
     }
@@ -462,7 +489,46 @@ impl BusDevice for Flash {
     }
 
     fn load(&mut self, offset: u32, data: &[u8]) -> Result<(), BusFault> {
-        mem::load(&mut self.mem, offset, data)
+        mem::load(&mut self.mem, offset, data)?;
+        self.dirty.mark(offset as usize, data.len());
+        Ok(())
+    }
+
+    fn save_state(&self) -> Option<Box<dyn Any>> {
+        Some(Box::new(CtlState {
+            seed: self.seed,
+            key_stage: self.key_stage,
+            locked: self.locked,
+            cr: self.cr,
+            sr: self.sr,
+            ar: self.ar,
+            op: self.op,
+            modified: self.modified,
+            triggers: self.triggers.clone(),
+            started: self.started,
+            request: self.request,
+            stats: self.stats,
+        }))
+    }
+
+    fn restore_state(&mut self, state: &dyn Any) {
+        let Some(s) = state.downcast_ref::<CtlState>() else { return };
+        self.seed = s.seed;
+        self.key_stage = s.key_stage;
+        self.locked = s.locked;
+        self.cr = s.cr;
+        self.sr = s.sr;
+        self.ar = s.ar;
+        self.op = s.op;
+        self.modified = s.modified;
+        self.triggers.clone_from(&s.triggers);
+        self.started = s.started;
+        self.request = s.request;
+        self.stats = s.stats;
+    }
+
+    fn as_paged_memory(&mut self) -> Option<&mut dyn PagedMemory> {
+        Some(self)
     }
 
     /// The array is non-volatile; the controller returns to its locked,
@@ -482,6 +548,24 @@ impl BusDevice for Flash {
 
     fn as_any_mut(&mut self) -> Option<&mut dyn Any> {
         Some(self)
+    }
+}
+
+impl PagedMemory for Flash {
+    fn page_size(&self) -> usize {
+        SECTOR_SIZE as usize
+    }
+    fn bytes(&self) -> &[u8] {
+        &self.mem
+    }
+    fn bytes_mut(&mut self) -> &mut [u8] {
+        &mut self.mem
+    }
+    fn is_page_dirty(&self, page: usize) -> bool {
+        self.dirty.is_dirty(page)
+    }
+    fn clear_dirty(&mut self) {
+        self.dirty.clear();
     }
 }
 

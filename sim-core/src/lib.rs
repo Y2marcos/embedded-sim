@@ -22,13 +22,16 @@ pub mod csr;
 pub mod dcache;
 pub mod decode;
 pub mod machine;
+pub mod snapshot;
 pub mod trap;
 
 pub use bus::{
-    AccessWidth, BusDevice, BusFault, BusMaster, InterruptController, ResetCause, SystemBus,
+    AccessWidth, BusDevice, BusFault, BusMaster, DirtyPages, InterruptController, PagedMemory,
+    ResetCause, SystemBus,
     SystemRequest,
 };
 pub use clock::{ClockHandle, VirtualClock};
 pub use cpu::{Cpu, StepOutcome};
-pub use machine::{Machine, RunExit};
+pub use machine::{Machine, MachineState, RunExit};
+pub use snapshot::{Snapshot, SnapshotRing};
 pub use trap::Exception;

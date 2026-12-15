@@ -34,6 +34,7 @@ pub mod reg {
 }
 
 /// Platform-level interrupt controller.
+#[derive(Clone)]
 pub struct Plic {
     priority: [u32; SOURCES],
     pending: u32,
@@ -155,6 +156,8 @@ impl BusDevice for Plic {
         *self = Self::new();
         self.claims = claims;
     }
+
+    whole_state!();
 
     fn as_any_mut(&mut self) -> Option<&mut dyn Any> {
         Some(self)

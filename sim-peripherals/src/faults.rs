@@ -204,6 +204,7 @@ impl FaultScript {
 }
 
 /// Device that fires cycle-triggered faults.
+#[derive(Clone)]
 pub struct FaultInjector {
     /// Sorted by cycle.
     pending: Vec<(u64, FaultKind)>,
@@ -259,6 +260,8 @@ impl BusDevice for FaultInjector {
 
     /// The schedule is absolute in virtual time and survives resets.
     fn reset(&mut self) {}
+
+    whole_state!();
 
     fn as_any_mut(&mut self) -> Option<&mut dyn Any> {
         Some(self)

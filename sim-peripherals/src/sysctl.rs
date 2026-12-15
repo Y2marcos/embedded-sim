@@ -33,6 +33,7 @@ pub const fn cause_bit(c: ResetCause) -> u32 {
 }
 
 /// System control block.
+#[derive(Clone)]
 pub struct SysCtl {
     cause: u32,
     count: u32,
@@ -114,6 +115,8 @@ impl BusDevice for SysCtl {
         self.reg_value(offset & !3)
             .map(|v| regs::extract(v, offset, AccessWidth::Byte) as u8)
     }
+
+    whole_state!();
 
     fn as_any_mut(&mut self) -> Option<&mut dyn Any> {
         Some(self)

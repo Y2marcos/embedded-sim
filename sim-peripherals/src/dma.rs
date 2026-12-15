@@ -106,6 +106,7 @@ impl Channel {
 }
 
 /// DMA controller.
+#[derive(Clone)]
 pub struct Dma {
     clock: ClockHandle,
     irq: u32,
@@ -232,6 +233,8 @@ impl BusDevice for Dma {
     fn reset(&mut self) {
         self.ch = [Channel::default(); CHANNELS];
     }
+
+    whole_state!();
 
     fn as_any_mut(&mut self) -> Option<&mut dyn Any> {
         Some(self)

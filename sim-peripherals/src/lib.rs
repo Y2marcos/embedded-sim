@@ -15,6 +15,21 @@
 //! `current_cycle` passed to [`sim_core::BusDevice::tick`].
 #![warn(missing_docs)]
 
+/// Implements `save_state`/`restore_state` for a device whose whole struct
+/// is its state (it must be `Clone + 'static`).
+macro_rules! whole_state {
+    () => {
+        fn save_state(&self) -> Option<Box<dyn std::any::Any>> {
+            Some(Box::new(self.clone()))
+        }
+        fn restore_state(&mut self, state: &dyn std::any::Any) {
+            if let Some(s) = state.downcast_ref::<Self>() {
+                *self = s.clone();
+            }
+        }
+    };
+}
+
 pub mod board;
 pub mod clint;
 pub mod dma;

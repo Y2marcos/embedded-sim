@@ -138,6 +138,26 @@ pub struct Uart {
     rx_script: VecDeque<(u64, u8)>,
     backend: Option<Box<dyn UartBackend>>,
     capture: Option<Vec<(u64, u8)>>,
+    /// Bytes transmitted on this timeline.
+    emitted: u64,
+    /// Most bytes ever handed to the backend. After a rewind, replayed
+    /// bytes below this mark are not sent to the host again.
+    high_water: u64,
+}
+
+/// UART state saved in snapshots (no host-side sinks).
+#[derive(Clone)]
+struct UartState {
+    ctrl: u32,
+    bauddiv: u32,
+    sticky: u32,
+    tx: Fifo,
+    rx: Fifo,
+    shifting: Option<(u8, u64)>,
+    rx_script: VecDeque<(u64, u8)>,
+    emitted: u64,
+    /// Test capture (only when enabled), so seeking forward restores it too.
+    captured: Option<Vec<(u64, u8)>>,
 }
 
 impl Uart {
@@ -154,6 +174,8 @@ impl Uart {
             rx_script: VecDeque::new(),
             backend: None,
             capture: None,
+            emitted: 0,
+            high_water: 0,
         }
     }
 
@@ -297,9 +319,13 @@ impl BusDevice for Uart {
                     if let Some(c) = &mut self.capture {
                         c.push((done, byte));
                     }
-                    if let Some(b) = &mut self.backend {
-                        b.transmit(byte, done);
+                    if self.emitted >= self.high_water {
+                        if let Some(b) = &mut self.backend {
+                            b.transmit(byte, done);
+                        }
+                        self.high_water = self.emitted + 1;
                     }
+                    self.emitted += 1;
                     self.shifting = None;
                     line_free = done;
                 }
@@ -348,6 +374,35 @@ impl BusDevice for Uart {
 
     fn as_any_mut(&mut self) -> Option<&mut dyn Any> {
         Some(self)
+    }
+
+    fn save_state(&self) -> Option<Box<dyn Any>> {
+        Some(Box::new(UartState {
+            ctrl: self.ctrl,
+            bauddiv: self.bauddiv,
+            sticky: self.sticky,
+            tx: self.tx,
+            rx: self.rx,
+            shifting: self.shifting,
+            rx_script: self.rx_script.clone(),
+            emitted: self.emitted,
+            captured: self.capture.clone(),
+        }))
+    }
+
+    fn restore_state(&mut self, state: &dyn Any) {
+        let Some(s) = state.downcast_ref::<UartState>() else { return };
+        self.ctrl = s.ctrl;
+        self.bauddiv = s.bauddiv;
+        self.sticky = s.sticky;
+        self.tx = s.tx;
+        self.rx = s.rx;
+        self.shifting = s.shifting;
+        self.rx_script.clone_from(&s.rx_script);
+        self.emitted = s.emitted;
+        if self.capture.is_some() {
+            self.capture.clone_from(&s.captured);
+        }
     }
 }
 

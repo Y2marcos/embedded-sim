@@ -31,6 +31,7 @@ pub mod reg {
 }
 
 /// Core-local interruptor for one hart.
+#[derive(Clone)]
 pub struct Clint {
     clock: ClockHandle,
     divisor: u64,
@@ -131,6 +132,8 @@ impl BusDevice for Clint {
         self.mtimecmp = u64::MAX;
         self.set_mtime(0);
     }
+
+    whole_state!();
 
     fn as_any_mut(&mut self) -> Option<&mut dyn Any> {
         Some(self)
