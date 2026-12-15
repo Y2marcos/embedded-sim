@@ -1,16 +1,18 @@
-//! A CPU wired to a system bus, with a cycle-bounded run loop.
+//! A CPU wired to a system bus: the step/run loop, interrupt delivery,
+//! `wfi` fast-forwarding and cold reset.
 
 use crate::bus::{BusFault, SystemBus};
 use crate::cpu::{Cpu, StepOutcome};
-use crate::trap::Exception;
+use crate::trap::{interrupt, Exception};
 
 /// Why [`Machine::run`] returned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunExit {
     /// The cycle budget was used up.
     CycleLimit,
-    /// The hart executed `wfi` with no interrupt enabled in `mie`, so it can
-    /// never wake up again. This is the conventional "firmware finished" exit.
+    /// The hart is asleep in `wfi` and no device has a future event that
+    /// could wake it. This is the conventional "firmware finished" exit
+    /// (e.g. `wfi` with `mie = 0` and no watchdog running).
     WfiHalt {
         /// pc after the `wfi`.
         pc: u32,
@@ -24,43 +26,56 @@ pub enum RunExit {
     },
 }
 
-/// Simple counters kept by the machine.
+/// Counters kept by the machine (survive cold resets).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct MachineStats {
     /// Instructions retired.
     pub retired: u64,
     /// Exceptions taken.
     pub traps: u64,
+    /// Software interrupts taken.
+    pub software_irqs: u64,
+    /// Timer interrupts taken.
+    pub timer_irqs: u64,
+    /// External interrupts taken.
+    pub external_irqs: u64,
     /// Cycles lost to bus stalls.
     pub stalls: u64,
-    /// Cycles spent asleep in `wfi`.
+    /// Cycles spent asleep in `wfi` (all skipped in fast-forward jumps).
     pub sleep_cycles: u64,
+    /// Number of fast-forward jumps.
+    pub fast_forwards: u64,
+    /// Cold resets (watchdog, brownout, explicit).
+    pub cold_resets: u64,
 }
 
 /// CPU + bus.
 pub struct Machine {
     /// The hart.
     pub cpu: Cpu,
-    /// The system bus and its devices.
+    /// The system bus, its devices and the virtual clock.
     pub bus: SystemBus,
     sleeping: bool,
     stats: MachineStats,
 }
 
 impl Machine {
-    /// Wire a CPU to a bus.
-    pub fn new(cpu: Cpu, bus: SystemBus) -> Self {
-        Self {
-            cpu,
-            bus,
-            sleeping: false,
-            stats: MachineStats::default(),
-        }
+    /// Wire a CPU to a bus. The bus clock is synchronised to the CPU.
+    pub fn new(cpu: Cpu, mut bus: SystemBus) -> Self {
+        let a = bus.advance(cpu.cycles());
+        let mut m = Self { cpu, bus, sleeping: false, stats: MachineStats::default() };
+        m.cpu.csrs.mip = a.mip;
+        m
     }
 
     /// Backdoor-load an image (e.g. an ELF segment). Keeps the decode cache coherent.
     pub fn load(&mut self, addr: u32, data: &[u8]) -> Result<(), BusFault> {
         self.bus.load(addr, data)
+    }
+
+    /// Current virtual cycle.
+    pub fn cycles(&self) -> u64 {
+        self.cpu.cycles()
     }
 
     /// Whether the hart is asleep in `wfi`.
@@ -73,28 +88,54 @@ impl Machine {
         self.stats
     }
 
-    /// Cold reset of CPU and devices (virtual time keeps running).
+    /// Cold reset of CPU and devices: registers, CSRs and volatile memory
+    /// are cleared, non-volatile memory is kept. Virtual time keeps running.
     pub fn reset(&mut self) {
         self.cpu.reset();
         self.bus.reset();
         self.sleeping = false;
+        self.stats.cold_resets += 1;
+        let a = self.bus.advance(self.cpu.cycles());
+        self.cpu.csrs.mip = a.mip;
     }
 
-    /// Execute one instruction (or one idle cycle while asleep), then tick
-    /// every device up to the new cycle count.
+    fn settle(&mut self, now: u64) {
+        let a = self.bus.advance(now);
+        self.cpu.csrs.mip = a.mip;
+        if a.cold_reset {
+            self.reset();
+        }
+    }
+
+    /// Execute one instruction (or take one interrupt, or make one
+    /// fast-forward jump while asleep), then advance the devices.
     pub fn step(&mut self) -> StepOutcome {
+        self.step_until(u64::MAX)
+    }
+
+    /// Like [`Machine::step`], but a `wfi` fast-forward never jumps past
+    /// `limit`.
+    pub fn step_until(&mut self, limit: u64) -> StepOutcome {
         if self.sleeping {
-            // Phase 2 replaces this with event-driven fast-forwarding and
-            // wakes the hart when `mip & mie` becomes non-zero.
             if self.cpu.csrs.mip & self.cpu.csrs.mie != 0 {
+                // Wake up. With mstatus.MIE set the interrupt is taken below;
+                // otherwise execution simply continues after the wfi.
                 self.sleeping = false;
             } else {
-                self.cpu.idle(1);
-                self.stats.sleep_cycles += 1;
-                self.bus.tick(self.cpu.cycles());
+                let now = self.cpu.cycles();
+                let Some(event) = self.bus.next_event() else {
+                    return StepOutcome::Halted;
+                };
+                let target = event.min(limit).max(now + 1);
+                self.cpu.idle(target - now);
+                self.stats.sleep_cycles += target - now;
+                self.stats.fast_forwards += 1;
+                self.settle(target);
                 return StepOutcome::Wfi;
             }
         }
+
+        self.bus.sync_clock(self.cpu.cycles());
         let outcome = self.cpu.step(&mut self.bus);
         match outcome {
             StepOutcome::Retired => self.stats.retired += 1,
@@ -102,28 +143,27 @@ impl Machine {
                 self.stats.retired += 1;
                 self.sleeping = true;
             }
+            StepOutcome::Interrupt(cause) => match cause {
+                interrupt::MACHINE_SOFTWARE => self.stats.software_irqs += 1,
+                interrupt::MACHINE_TIMER => self.stats.timer_irqs += 1,
+                _ => self.stats.external_irqs += 1,
+            },
             StepOutcome::Trapped(_) => self.stats.traps += 1,
             StepOutcome::Stalled => self.stats.stalls += 1,
-            StepOutcome::Lockup(_) => {}
+            StepOutcome::Lockup(_) | StepOutcome::Halted => {}
         }
-        self.bus.tick(self.cpu.cycles());
+        let now = self.cpu.cycles();
+        self.settle(now);
         outcome
     }
 
-    /// Run until `max_cycles` total cycles have elapsed, the hart halts in
-    /// `wfi` with interrupts disabled, or it locks up.
+    /// Run until `max_cycles` total cycles have elapsed, the hart halts
+    /// (asleep with nothing left that could wake it), or it locks up.
     pub fn run(&mut self, max_cycles: u64) -> RunExit {
         while self.cpu.cycles() < max_cycles {
-            match self.step() {
-                StepOutcome::Wfi if self.cpu.csrs.mie == 0 => {
-                    return RunExit::WfiHalt { pc: self.cpu.pc };
-                }
-                StepOutcome::Lockup(cause) => {
-                    return RunExit::Lockup {
-                        pc: self.cpu.pc,
-                        cause,
-                    }
-                }
+            match self.step_until(max_cycles) {
+                StepOutcome::Halted => return RunExit::WfiHalt { pc: self.cpu.pc },
+                StepOutcome::Lockup(cause) => return RunExit::Lockup { pc: self.cpu.pc, cause },
                 _ => {}
             }
         }

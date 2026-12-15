@@ -2,6 +2,7 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use crate::clock::{ClockHandle, VirtualClock};
 use core::any::Any;
 
 /// Width of a single bus access.
@@ -99,6 +100,55 @@ pub trait BusDevice {
     fn as_any_mut(&mut self) -> Option<&mut dyn Any> {
         None
     }
+
+    /// The next virtual cycle at which this device needs a [`BusDevice::tick`]
+    /// even if software does not touch it (a UART frame finishing, a timer
+    /// compare, a watchdog underflow). `None` means "nothing scheduled".
+    ///
+    /// The bus re-queries this after every tick and after every bus access
+    /// to the device, and feeds it to the [`VirtualClock`] scheduler.
+    fn next_event(&self) -> Option<u64> {
+        None
+    }
+
+    /// Devices that drive CPU interrupt lines (CLINT, PLIC) return themselves.
+    fn as_interrupt_controller(&mut self) -> Option<&mut dyn InterruptController> {
+        None
+    }
+
+    /// Devices that initiate bus transactions (DMA) return themselves.
+    fn as_bus_master(&mut self) -> Option<&mut dyn BusMaster> {
+        None
+    }
+
+    /// Board-level requests raised during the last tick (e.g. a watchdog
+    /// asking for a cold reset).
+    fn take_system_request(&mut self) -> Option<SystemRequest> {
+        None
+    }
+}
+
+/// A device that turns IRQ lines into `mip` bits.
+pub trait InterruptController {
+    /// Present the level of every device IRQ line (bit `n` = IRQ id `n`).
+    fn update_lines(&mut self, lines: u64);
+    /// `mip` bits this controller asserts (`MSIP`, `MTIP`, `MEIP`).
+    fn mip(&self) -> u32;
+}
+
+/// A device that masters the bus.
+pub trait BusMaster {
+    /// Perform every transfer due at or before `now`. The master itself is
+    /// temporarily unmapped while this runs, so it cannot reach its own
+    /// registers through `bus`.
+    fn service(&mut self, now: u64, bus: &mut SystemBus);
+}
+
+/// Requests a device can make to the board.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemRequest {
+    /// Cold reset: CPU registers and volatile memory are cleared, flash is kept.
+    ColdReset,
 }
 
 /// Errors raised while building the memory map.
@@ -126,26 +176,54 @@ pub enum MapError {
         /// Requested size.
         size: u32,
     },
+    /// More devices than the bus can track.
+    #[error("too many devices (max {MAX_DEVICES})")]
+    TooManyDevices,
 }
+
+/// Maximum number of mapped devices (dirty/controller sets are `u64` masks).
+pub const MAX_DEVICES: usize = 64;
 
 struct Region {
     base: u32,
     /// Inclusive end address.
     last: u32,
-    device: Box<dyn BusDevice>,
+    /// `None` only while a bus master is being serviced.
+    device: Option<Box<dyn BusDevice>>,
+    /// IRQ id asserted at the last tick.
+    irq: Option<u32>,
 }
 
-/// MMIO address router.
+/// Result of [`SystemBus::advance`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Advance {
+    /// `mip` bits driven by the interrupt controllers.
+    pub mip: u32,
+    /// Device IRQ lines (bit `n` = IRQ id `n`).
+    pub lines: u64,
+    /// A device asked for a cold reset.
+    pub cold_reset: bool,
+}
+
+/// MMIO address router and device scheduler.
 ///
 /// Regions are kept sorted by base address; lookup checks the most recently
 /// hit region first (instruction fetch and stack traffic are very local),
 /// then falls back to a binary search. No allocation happens on the access
-/// path.
+/// path or in [`SystemBus::advance`].
+///
+/// Devices are ticked lazily: only when their scheduled
+/// [`BusDevice::next_event`] is due, or when software (or a bus master)
+/// accessed them since the last advance.
 pub struct SystemBus {
     regions: Vec<Region>,
     last_hit: usize,
-    /// Level-sensitive IRQ lines asserted during the most recent [`SystemBus::tick`].
-    pending_irqs: u64,
+    clock: VirtualClock,
+    /// Devices accessed since the last advance (bit = region index).
+    dirty: u64,
+    controllers: u64,
+    masters: u64,
+    lines: u64,
     /// Inclusive byte range written since the last [`SystemBus::take_written_range`].
     written: Option<(u32, u32)>,
 }
@@ -157,14 +235,39 @@ impl Default for SystemBus {
 }
 
 impl SystemBus {
-    /// An empty bus.
+    /// An empty bus at virtual cycle 0.
     pub fn new() -> Self {
         Self {
             regions: Vec::new(),
             last_hit: 0,
-            pending_irqs: 0,
+            clock: VirtualClock::new(),
+            dirty: 0,
+            controllers: 0,
+            masters: 0,
+            lines: 0,
             written: None,
         }
+    }
+
+    /// The virtual clock.
+    pub fn clock(&self) -> &VirtualClock {
+        &self.clock
+    }
+
+    /// The virtual clock (mutable, for snapshot restore).
+    pub fn clock_mut(&mut self) -> &mut VirtualClock {
+        &mut self.clock
+    }
+
+    /// A handle for devices that need the current cycle.
+    pub fn clock_handle(&self) -> ClockHandle {
+        self.clock.handle()
+    }
+
+    /// Current virtual cycle.
+    #[inline]
+    pub fn cycles(&self) -> u64 {
+        self.clock.cycles()
     }
 
     /// Map `device` at `[base, base + size)`.
@@ -179,22 +282,38 @@ impl SystemBus {
             Some(l) if size > 0 => l,
             _ => return Err(MapError::InvalidRegion { name, base, size }),
         };
-        if let Some(r) = self
-            .regions
-            .iter()
-            .find(|r| base <= r.last && r.base <= last)
-        {
-            return Err(MapError::Overlap {
-                name,
-                base,
-                size,
-                other: r.device.name(),
-            });
+        if self.regions.len() >= MAX_DEVICES {
+            return Err(MapError::TooManyDevices);
+        }
+        if let Some(r) = self.regions.iter().find(|r| base <= r.last && r.base <= last) {
+            let other = r.device.as_ref().map_or("?", |d| d.name());
+            return Err(MapError::Overlap { name, base, size, other });
         }
         let idx = self.regions.partition_point(|r| r.base < base);
-        self.regions.insert(idx, Region { base, last, device });
+        self.regions.insert(idx, Region { base, last, device: Some(device), irq: None });
         self.last_hit = 0;
+        self.reindex();
         Ok(())
+    }
+
+    /// Recompute role masks and the schedule after the region list changed.
+    fn reindex(&mut self) {
+        self.controllers = 0;
+        self.masters = 0;
+        self.clock.resize(self.regions.len());
+        for (i, r) in self.regions.iter_mut().enumerate() {
+            if let Some(d) = r.device.as_mut() {
+                if d.as_interrupt_controller().is_some() {
+                    self.controllers |= 1 << i;
+                }
+                if d.as_bus_master().is_some() {
+                    self.masters |= 1 << i;
+                }
+                self.clock.schedule(i, d.next_event());
+            }
+        }
+        // Tick everything once at the next advance so IRQ levels are known.
+        self.dirty = if self.regions.len() == 64 { u64::MAX } else { (1 << self.regions.len()) - 1 };
     }
 
     #[inline]
@@ -225,7 +344,7 @@ impl SystemBus {
         let r = &self.regions[i];
         // Aligned accesses never straddle a region whose bounds are aligned,
         // but regions of odd size are legal, so check the tail explicitly.
-        if addr + (width.bytes() - 1) > r.last {
+        if addr + (width.bytes() - 1) > r.last || r.device.is_none() {
             return Err(BusFault::UnmappedAddress(addr));
         }
         Ok((i, addr - r.base))
@@ -235,19 +354,22 @@ impl SystemBus {
     #[inline]
     pub fn read(&mut self, addr: u32, width: AccessWidth) -> Result<u32, BusFault> {
         let (i, off) = self.route(addr, width)?;
-        self.regions[i]
-            .device
-            .read(off, width)
-            .map(|v| v & width.mask())
+        self.dirty |= 1 << i;
+        match self.regions[i].device.as_mut() {
+            Some(d) => d.read(off, width).map(|v| v & width.mask()),
+            None => Err(BusFault::UnmappedAddress(addr)),
+        }
     }
 
     /// Write the low `width` bytes of `value` at `addr`.
     #[inline]
     pub fn write(&mut self, addr: u32, width: AccessWidth, value: u32) -> Result<(), BusFault> {
         let (i, off) = self.route(addr, width)?;
-        self.regions[i]
-            .device
-            .write(off, width, value & width.mask())?;
+        self.dirty |= 1 << i;
+        match self.regions[i].device.as_mut() {
+            Some(d) => d.write(off, width, value & width.mask())?,
+            None => return Err(BusFault::UnmappedAddress(addr)),
+        }
         self.note_written(addr, addr + (width.bytes() - 1));
         Ok(())
     }
@@ -268,24 +390,81 @@ impl SystemBus {
         self.written.take()
     }
 
-    /// Advance every device to `current_cycle` and latch asserted IRQ lines
-    /// (ids 0..=63) into [`SystemBus::pending_irqs`].
-    pub fn tick(&mut self, current_cycle: u64) -> u64 {
-        let mut lines = 0u64;
-        for r in &mut self.regions {
-            if let Some(id) = r.device.tick(current_cycle) {
-                if id < 64 {
-                    lines |= 1 << id;
-                }
-            }
-        }
-        self.pending_irqs = lines;
-        lines
+    /// Set the current cycle without ticking anything (called before each
+    /// instruction so devices see the right time on register access).
+    #[inline]
+    pub fn sync_clock(&mut self, now: u64) {
+        self.clock.set_cycles(now);
     }
 
-    /// IRQ lines asserted at the last tick (bit `n` = IRQ id `n`).
+    /// Earliest cycle at which some device has scheduled work.
+    pub fn next_event(&mut self) -> Option<u64> {
+        self.clock.next_deadline()
+    }
+
+    /// Move time to `now`, then service and tick every device that is due
+    /// or was accessed since the last advance, recompute IRQ lines, and
+    /// let the interrupt controllers produce `mip`.
+    pub fn advance(&mut self, now: u64) -> Advance {
+        self.clock.set_cycles(now);
+        let mut cold_reset = false;
+        // A bus master may touch other devices, which makes them dirty
+        // again; a few passes always settle because masters only act when
+        // their own deadline is due.
+        for _ in 0..4 {
+            let mut work = core::mem::take(&mut self.dirty);
+            while let Some(i) = self.clock.pop_due() {
+                work |= 1 << i;
+            }
+            if work == 0 {
+                break;
+            }
+            while work != 0 {
+                let i = work.trailing_zeros() as usize;
+                work &= work - 1;
+                cold_reset |= self.tick_device(i, now);
+            }
+        }
+        self.lines = self
+            .regions
+            .iter()
+            .filter_map(|r| r.irq)
+            .filter(|&id| id < 64)
+            .fold(0, |acc, id| acc | 1 << id);
+        let mut mip = 0;
+        let mut c = self.controllers;
+        while c != 0 {
+            let i = c.trailing_zeros() as usize;
+            c &= c - 1;
+            if let Some(ic) = self.regions[i].device.as_mut().and_then(|d| d.as_interrupt_controller()) {
+                ic.update_lines(self.lines);
+                mip |= ic.mip();
+            }
+        }
+        Advance { mip, lines: self.lines, cold_reset }
+    }
+
+    fn tick_device(&mut self, i: usize, now: u64) -> bool {
+        if self.masters & (1 << i) != 0 {
+            if let Some(mut dev) = self.regions[i].device.take() {
+                if let Some(m) = dev.as_bus_master() {
+                    m.service(now, self);
+                }
+                self.regions[i].device = Some(dev);
+            }
+        }
+        let Some(dev) = self.regions[i].device.as_mut() else { return false };
+        let irq = dev.tick(now);
+        let reset = dev.take_system_request() == Some(SystemRequest::ColdReset);
+        let next = dev.next_event();
+        self.regions[i].irq = irq;
+        self.clock.schedule(i, next);
+        reset
+    }
+
+    /// IRQ lines asserted at the last advance (bit `n` = IRQ id `n`).
     pub fn pending_irqs(&self) -> u64 {
-        self.pending_irqs
+        self.lines
     }
 
     /// Backdoor-load `data` at `addr` (may span several adjacent regions).
@@ -300,7 +479,9 @@ impl SystemBus {
             let r = &mut self.regions[i];
             let room = (r.last - cur) as usize + 1;
             let n = room.min(rest.len());
-            r.device.load(cur - r.base, &rest[..n])?;
+            let dev = r.device.as_mut().ok_or(BusFault::UnmappedAddress(cur))?;
+            dev.load(cur - r.base, &rest[..n])?;
+            self.dirty |= 1 << i;
             rest = &rest[n..];
             cur = cur.wrapping_add(n as u32);
             if cur == 0 && !rest.is_empty() {
@@ -314,7 +495,7 @@ impl SystemBus {
     pub fn peek(&mut self, addr: u32) -> Option<u8> {
         let i = self.find(addr)?;
         let r = &self.regions[i];
-        r.device.peek(addr - r.base)
+        r.device.as_ref()?.peek(addr - r.base)
     }
 
     /// Whether `[addr, addr+len)` is fully covered by mapped regions.
@@ -322,14 +503,10 @@ impl SystemBus {
         if len == 0 {
             return true;
         }
-        let Some(end) = addr.checked_add(len - 1) else {
-            return false;
-        };
+        let Some(end) = addr.checked_add(len - 1) else { return false };
         let mut cur = addr;
         loop {
-            let Some(i) = self.find(cur) else {
-                return false;
-            };
+            let Some(i) = self.find(cur) else { return false };
             let last = self.regions[i].last;
             if last >= end {
                 return true;
@@ -338,26 +515,35 @@ impl SystemBus {
         }
     }
 
-    /// Reset every device.
+    /// Reset every device (cold reset). Virtual time keeps running.
     pub fn reset(&mut self) {
         for r in &mut self.regions {
-            r.device.reset();
+            if let Some(d) = r.device.as_mut() {
+                d.reset();
+            }
+            r.irq = None;
         }
-        self.pending_irqs = 0;
+        self.lines = 0;
+        self.written = None;
+        self.reindex();
     }
 
-    /// Find the first device of concrete type `T`.
+    /// Find the first device of concrete type `T`. The device is treated as
+    /// accessed, so it is ticked (and its IRQ/schedule refreshed) at the next
+    /// [`SystemBus::advance`].
     pub fn device_mut<T: Any>(&mut self) -> Option<&mut T> {
-        self.regions
-            .iter_mut()
-            .find_map(|r| r.device.as_any_mut().and_then(|a| a.downcast_mut::<T>()))
+        let i = self.regions.iter_mut().position(|r| {
+            r.device.as_mut().and_then(|d| d.as_any_mut()).is_some_and(|a| a.is::<T>())
+        })?;
+        self.dirty |= 1 << i;
+        self.regions[i].device.as_mut()?.as_any_mut()?.downcast_mut::<T>()
     }
 
     /// Iterate over the memory map as `(base, size, name)`.
     pub fn memory_map(&self) -> impl Iterator<Item = (u32, u32, &'static str)> + '_ {
         self.regions
             .iter()
-            .map(|r| (r.base, r.last - r.base + 1, r.device.name()))
+            .map(|r| (r.base, r.last - r.base + 1, r.device.as_ref().map_or("?", |d| d.name())))
     }
 }
 

@@ -16,6 +16,7 @@
 extern crate alloc;
 
 pub mod bus;
+pub mod clock;
 pub mod cpu;
 pub mod csr;
 pub mod dcache;
@@ -23,7 +24,8 @@ pub mod decode;
 pub mod machine;
 pub mod trap;
 
-pub use bus::{AccessWidth, BusDevice, BusFault, SystemBus};
+pub use bus::{AccessWidth, BusDevice, BusFault, BusMaster, InterruptController, SystemBus, SystemRequest};
+pub use clock::{ClockHandle, VirtualClock};
 pub use cpu::{Cpu, StepOutcome};
 pub use machine::{Machine, RunExit};
 pub use trap::Exception;

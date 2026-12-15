@@ -13,12 +13,18 @@
 //! catches firmware that targets the wrong peripheral.
 //!
 //! Timing: a byte written to `DATA` enters the FIFO immediately; the shifter
-//! takes one byte at a time and the byte reaches the backend `10 * BAUDDIV`
-//! cycles after transmission starts. Back-to-back bytes are serialized
-//! exactly, even when `tick` is called sparsely.
+//! starts it at the end of the writing instruction and the byte reaches the
+//! backend `10 * BAUDDIV` cycles later. Bytes already queued go out back to
+//! back with exact spacing. The UART reports the end of the current frame
+//! (and the next scripted RX arrival) through `next_event`, so it is only
+//! ticked when something happens.
+//!
+//! RX: host code can deliver bytes immediately with [`Uart::receive`] or
+//! deterministically at chosen virtual cycles with [`Uart::schedule_rx`].
 
 use sim_core::{AccessWidth, BusDevice, BusFault};
 use std::any::Any;
+use std::collections::VecDeque;
 use std::io::Write;
 
 /// FIFO depth (both directions).
@@ -128,9 +134,8 @@ pub struct Uart {
     rx: Fifo,
     /// Byte on the wire and the cycle at which its stop bit ends.
     shifting: Option<(u8, u64)>,
-    /// Cycle of the previous `tick`, used as the start time for bytes
-    /// written since then.
-    last_tick: u64,
+    /// Scripted RX arrivals `(cycle, byte)`, sorted by cycle.
+    rx_script: VecDeque<(u64, u8)>,
     backend: Option<Box<dyn UartBackend>>,
     capture: Option<Vec<(u64, u8)>>,
 }
@@ -146,7 +151,7 @@ impl Uart {
             tx: Fifo::new(),
             rx: Fifo::new(),
             shifting: None,
-            last_tick: 0,
+            rx_script: VecDeque::new(),
             backend: None,
             capture: None,
         }
@@ -187,6 +192,18 @@ impl Uart {
             return false;
         }
         true
+    }
+
+    /// Deliver `bytes` to the RX side starting at virtual cycle `at`, one
+    /// frame time apart (at the current `BAUDDIV`). Deterministic
+    /// alternative to [`Uart::receive`].
+    pub fn schedule_rx(&mut self, at: u64, bytes: &[u8]) {
+        let frame = self.frame_cycles();
+        for (i, &b) in bytes.iter().enumerate() {
+            let t = at + frame * i as u64;
+            let pos = self.rx_script.partition_point(|&(c, _)| c <= t);
+            self.rx_script.insert(pos, (t, b));
+        }
     }
 
     fn frame_cycles(&self) -> u64 {
@@ -264,8 +281,16 @@ impl BusDevice for Uart {
     }
 
     fn tick(&mut self, current_cycle: u64) -> Option<u32> {
-        // Bytes written since the previous tick start no earlier than that tick.
-        let mut line_free = self.last_tick;
+        while let Some(&(at, byte)) = self.rx_script.front() {
+            if at > current_cycle {
+                break;
+            }
+            self.rx_script.pop_front();
+            self.receive(byte);
+        }
+        // A byte that was waiting in the FIFO starts when the line frees up;
+        // a byte written since the last tick starts now.
+        let mut line_free = current_cycle;
         loop {
             match self.shifting {
                 Some((byte, done)) if done <= current_cycle => {
@@ -280,16 +305,21 @@ impl BusDevice for Uart {
                 }
                 Some(_) => break,
                 None => match self.tx.pop() {
-                    Some(byte) => {
-                        let start = line_free.max(self.last_tick);
-                        self.shifting = Some((byte, start + self.frame_cycles()));
-                    }
+                    Some(byte) => self.shifting = Some((byte, line_free + self.frame_cycles())),
                     None => break,
                 },
             }
         }
-        self.last_tick = current_cycle;
         self.irq_asserted().then_some(self.irq)
+    }
+
+    fn next_event(&self) -> Option<u64> {
+        let tx = self.shifting.map(|(_, done)| done);
+        let rx = self.rx_script.front().map(|&(at, _)| at);
+        match (tx, rx) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     fn name(&self) -> &'static str {
@@ -338,12 +368,14 @@ mod tests {
         u.write(reg::DATA, Byte, u32::from(b'A')).expect("w");
         u.write(reg::DATA, Byte, u32::from(b'B')).expect("w");
         assert_eq!(st(&mut u) & status::TX_IDLE, 0);
-        u.tick(101); // A starts at 100, done at 140
-        u.tick(139);
+        u.tick(101); // A starts at 101, done at 141
+        assert_eq!(u.next_event(), Some(141));
+        u.tick(140);
         assert!(u.captured_timed().is_empty());
         // Sparse tick far in the future: both bytes complete, back to back.
         u.tick(1000);
-        assert_eq!(u.captured_timed(), &[(140, b'A'), (180, b'B')]);
+        assert_eq!(u.captured_timed(), &[(141, b'A'), (181, b'B')]);
+        assert_eq!(u.next_event(), None);
         assert_ne!(st(&mut u) & status::TX_IDLE, 0);
     }
 
@@ -384,6 +416,21 @@ mod tests {
         assert_eq!(u.tick(3), Some(7));
         assert!(!u.receive(b'y'), "RX disabled");
         assert_ne!(st(&mut u) & status::RX_OVERRUN, 0);
+    }
+
+    #[test]
+    fn scheduled_rx_arrives_on_time() {
+        let mut u = Uart::new(3);
+        u.write(reg::CTRL, Word, ctrl::TXEN | ctrl::RXEN | ctrl::RXIE).expect("w");
+        u.schedule_rx(500, b"ok");
+        assert_eq!(u.next_event(), Some(500));
+        assert_eq!(u.tick(499), None);
+        assert_eq!(u.tick(500), Some(3));
+        assert_eq!(u.next_event(), Some(660), "second byte one frame (160 cycles) later");
+        assert_eq!(u.read(reg::DATA, Word), Ok(u32::from(b'o')));
+        assert_eq!(u.tick(660), Some(3));
+        assert_eq!(u.read(reg::DATA, Word), Ok(u32::from(b'k')));
+        assert_eq!(u.next_event(), None);
     }
 
     #[test]

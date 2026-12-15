@@ -1,10 +1,10 @@
 //! The RV32IMC hart: register file, fetch/decode/execute and trap entry.
 
 use crate::bus::{AccessWidth, BusFault, SystemBus};
-use crate::csr::{Csrs, MSTATUS_MIE, MSTATUS_MPIE};
+use crate::csr::{Csrs, MIP_MEIP, MIP_MSIP, MIP_MTIP, MSTATUS_MIE, MSTATUS_MPIE};
 use crate::dcache::{CachedOp, DecodeCache};
 use crate::decode::{self, AluOp, BranchCond, CsrOp, DecodedOp, LoadKind, Reg};
-use crate::trap::Exception;
+use crate::trap::{interrupt, Exception};
 
 /// Cycle costs of the simple in-order timing model.
 ///
@@ -34,8 +34,15 @@ pub enum StepOutcome {
     Retired,
     /// The instruction raised an exception; `pc` now points at the handler.
     Trapped(Exception),
+    /// An interrupt was taken (payload: cause code without the interrupt
+    /// bit); `pc` now points at the handler and nothing retired.
+    Interrupt(u32),
     /// `wfi` retired: the hart would like to sleep until an interrupt.
+    /// [`crate::Machine`] also reports this for every idle (fast-forward) step.
     Wfi,
+    /// Reported by [`crate::Machine`] only: the hart is asleep in `wfi` and
+    /// no device has any future event that could wake it.
+    Halted,
     /// A device reported [`BusFault::FlashBusy`]; nothing retired and the
     /// same instruction will be retried.
     Stalled,
@@ -162,6 +169,10 @@ impl Cpu {
         if let Some((lo, hi)) = bus.take_written_range() {
             self.dcache.invalidate(lo, hi);
         }
+        if let Some(cause) = self.pending_interrupt() {
+            self.enter_trap(self.pc, cause | 0x8000_0000, 0);
+            return StepOutcome::Interrupt(cause);
+        }
         let pc = self.pc;
         let entry = match self.dcache.get(pc) {
             Some(e) => e,
@@ -179,6 +190,28 @@ impl Cpu {
                 outcome
             }
             Err(f) => self.fault(pc, f),
+        }
+    }
+
+    /// The interrupt that would be taken before the next instruction, if
+    /// any: globally enabled and both pending and enabled in `mip`/`mie`.
+    /// Priority order (privileged spec): MEI, MSI, MTI.
+    #[inline]
+    pub fn pending_interrupt(&self) -> Option<u32> {
+        if self.csrs.mstatus & MSTATUS_MIE == 0 {
+            return None;
+        }
+        let p = self.csrs.mip & self.csrs.mie;
+        if p == 0 {
+            None
+        } else if p & MIP_MEIP != 0 {
+            Some(interrupt::MACHINE_EXTERNAL)
+        } else if p & MIP_MSIP != 0 {
+            Some(interrupt::MACHINE_SOFTWARE)
+        } else if p & MIP_MTIP != 0 {
+            Some(interrupt::MACHINE_TIMER)
+        } else {
+            None
         }
     }
 
