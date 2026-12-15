@@ -105,12 +105,17 @@ impl VirtualClock {
         self.scheduled.clear();
         self.scheduled.resize(devices, None);
         self.capacity = Self::MIN_CAPACITY.max(devices * 4);
-        self.heap = BinaryHeap::with_capacity(self.capacity);
+        self.heap.clear();
+        // Only (re)allocates when the device count grew past the reservation,
+        // so a cold reset (same devices) never allocates.
+        self.heap.reserve_exact(self.capacity);
     }
 
     /// Set (or clear, with `None`) the single pending deadline of `device`.
     pub fn schedule(&mut self, device: usize, at: Option<u64>) {
-        let Some(slot) = self.scheduled.get_mut(device) else { return };
+        let Some(slot) = self.scheduled.get_mut(device) else {
+            return;
+        };
         if *slot == at {
             return;
         }
@@ -120,7 +125,11 @@ impl VirtualClock {
                 self.rebuild();
             } else {
                 self.seq += 1;
-                self.heap.push(Reverse(Entry { at, seq: self.seq, device }));
+                self.heap.push(Reverse(Entry {
+                    at,
+                    seq: self.seq,
+                    device,
+                }));
             }
         }
     }
@@ -130,7 +139,11 @@ impl VirtualClock {
         for (device, at) in self.scheduled.iter().enumerate() {
             if let Some(at) = *at {
                 self.seq += 1;
-                self.heap.push(Reverse(Entry { at, seq: self.seq, device }));
+                self.heap.push(Reverse(Entry {
+                    at,
+                    seq: self.seq,
+                    device,
+                }));
             }
         }
     }

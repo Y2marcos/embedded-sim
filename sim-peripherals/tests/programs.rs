@@ -202,3 +202,54 @@ fn cycle_limit_stops_an_infinite_loop() {
     assert_eq!(m.cpu.cycles(), 1_002);
     assert_eq!(m.cpu.csrs.minstret, 501);
 }
+
+/// DMA unit-level check through the real bus: word copy SRAM -> SRAM with
+/// exact pacing, completion IRQ on its PLIC line, and decode-cache
+/// coherence (the destination holds code that is executed afterwards).
+#[test]
+fn dma_copies_code_and_cpu_executes_it() {
+    use sim_peripherals::board::map::DMA_BASE;
+    use sim_peripherals::dma::{ctrl, reg, status};
+    let mut m = machine_at_sram(&[]);
+    // Destination initially holds `jal zero, 0` (spin), cached by running it.
+    m.load(SRAM_BASE, &words(&[0x0000006f])).expect("load");
+    for _ in 0..3 {
+        m.step();
+    }
+    // Source: addi a0, zero, 42 ; wfi
+    m.load(SRAM_BASE + 0x800, &words(&[0x02a00513, 0x10500073]))
+        .expect("load");
+    let w = |m: &mut Machine, off: u32, v: u32| {
+        m.bus
+            .write(DMA_BASE + off, AccessWidth::Word, v)
+            .expect("dma reg")
+    };
+    w(&mut m, reg::SRC, SRAM_BASE + 0x800);
+    w(&mut m, reg::DST, SRAM_BASE);
+    w(&mut m, reg::COUNT, 2);
+    let start = m.cycles();
+    w(
+        &mut m,
+        reg::CTRL,
+        ctrl::EN | ctrl::IE | ctrl::WIDTH_WORD | ctrl::SRC_INC | ctrl::DST_INC | ctrl::pace(10),
+    );
+    while m
+        .bus
+        .read(DMA_BASE + reg::STATUS, AccessWidth::Word)
+        .expect("st")
+        & status::BUSY
+        != 0
+    {
+        m.step();
+    }
+    assert!(m.cycles() >= start + 20, "two transfers, 10 cycles apart");
+    assert_eq!(
+        m.bus.pending_irqs() & (1 << 2),
+        1 << 2,
+        "DMA IRQ line asserted"
+    );
+    // The spinning `jal` was overwritten: the CPU must re-decode and run the new code.
+    m.cpu.pc = SRAM_BASE;
+    assert!(matches!(m.run(m.cycles() + 1_000), RunExit::WfiHalt { .. }));
+    assert_eq!(m.cpu.reg(10), 42);
+}

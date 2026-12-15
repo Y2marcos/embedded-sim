@@ -9,7 +9,7 @@ image is bit-for-bit identical.
 | Phase | Scope | State |
 |-------|-------|-------|
 | 1 | Workspace, RV32IMC decoder + decode cache, SystemBus, SRAM, UART0, ELF loader, CLI | done |
-| 2 | Event scheduler, CLINT, WFI fast-forward, DMA, IWDG | planned |
+| 2 | Event scheduler, CLINT, PLIC, WFI fast-forward, DMA, IWDG | done |
 | 3 | NOR flash physics, TOML fault injection | planned |
 | 4 | CoW snapshots, reverse execution, GDB RSP server | planned |
 
@@ -17,8 +17,8 @@ image is bit-for-bit identical.
 
 | Crate | Contents |
 |-------|----------|
-| `sim-core` | `Cpu` (RV32IMC, M-mode CSRs, precise traps), `decode` (compressed instructions expanded to base ops), `DecodeCache` (halfword-indexed, range invalidation), `BusDevice` / `SystemBus`, `Machine` run loop. `no_std` + `alloc` with `--no-default-features` (builds for `riscv32imc-unknown-none-elf`). |
-| `sim-peripherals` | `Sram` (4 KiB dirty-page bitmap), `Uart` (16-byte FIFOs, baud timing, IRQ), read-only `Flash` array, reference `Board`. |
+| `sim-core` | `Cpu` (RV32IMC, M-mode CSRs, precise traps and interrupts), `decode` (compressed instructions expanded to base ops), `DecodeCache` (halfword-indexed, range invalidation), `BusDevice` / `SystemBus`, `VirtualClock` (BinaryHeap event scheduler), `Machine` run loop with `wfi` fast-forward and cold reset. `no_std` + `alloc` with `--no-default-features` (builds for `riscv32imc-unknown-none-elf`). |
+| `sim-peripherals` | `Sram` (4 KiB dirty-page bitmap), `Uart` (16-byte FIFOs, baud timing, IRQ, scripted RX), `Clint`, `Plic`, `Dma` (4 channels, bus master, flow control), `Iwdg`, read-only `Flash` array, reference `Board`. |
 | `sim-debug` | Placeholder for the Phase 4 GDB server. |
 | `sim-cli` | `embsim` binary, ELF loader (`object`), traced run loop. |
 
@@ -28,7 +28,13 @@ image is bit-for-bit identical.
 |--------|------|------|
 | Flash | `0x0800_0000` | 512 KiB (read-only from the bus until Phase 3) |
 | SRAM | `0x2000_0000` | 128 KiB |
-| UART0 | `0x4000_0000` | 4 KiB window, IRQ 1 (register map in `sim-peripherals/src/uart.rs`) |
+| CLINT | `0x0200_0000` | 64 KiB (`msip`, `mtimecmp` at `+0x4000`, `mtime` at `+0xBFF8`) |
+| PLIC | `0x0C00_0000` | 64 MiB (sources 1..31, one M-mode context) |
+| UART0 | `0x4000_0000` | 4 KiB, PLIC source 1 |
+| DMA | `0x4000_1000` | 4 KiB, PLIC source 2 |
+| IWDG | `0x4000_2000` | 4 KiB, cold reset on underflow |
+
+Register maps are documented at the top of each device's source file.
 
 ## Usage
 
@@ -37,8 +43,9 @@ cargo run --release -p sim-cli -- run sim-cli/tests/fixtures/hello_c.elf
 cargo run --release -p sim-cli -- run firmware.elf --trace --max-cycles 1000000
 ```
 
-Firmware ends the run by executing `wfi` with `mie = 0` (nothing could ever
-wake it). Exit codes: 0 halted, 2 cycle limit, 3 lockup (fetch fault at the
+Firmware ends the run by sleeping in `wfi` when no device has any future
+event that could wake it (for example `wfi` with `mie = 0` and no watchdog
+running). Exit codes: 0 halted, 2 cycle limit, 3 lockup (fetch fault at the
 trap vector), 1 usage/load error.
 
 `firmware/` holds the test firmware sources; `firmware/build.sh` rebuilds the
@@ -55,5 +62,14 @@ fixtures with clang + lld.
   traps; undecodable or reserved encodings become `IllegalInstruction`.
 * **No allocation in the hot loop.** Enforced by `sim-cli/tests/no_alloc.rs`
   with a counting global allocator.
+* **Event-driven devices.** Each device reports its next deadline
+  (`BusDevice::next_event`) to the `VirtualClock` heap. Devices are ticked
+  only when due or when accessed, and a sleeping hart jumps straight to the
+  next deadline. Ties are ordered by scheduling sequence, so runs are
+  reproducible.
+* **Interrupts.** CLINT drives `MSIP`/`MTIP`, the PLIC drives `MEIP` from
+  level-sensitive device lines with priority/threshold arbitration and
+  claim/complete. Priority between causes follows the privileged spec
+  (MEI > MSI > MTI); nesting works by re-enabling `mstatus.MIE` in a handler.
 * **Timing model.** 1 cycle per instruction, 2 for loads/stores and taken
   branches/jumps, 3 for `mul*`, 34 for `div*`/`rem*`, 3 for trap entry/`mret`.

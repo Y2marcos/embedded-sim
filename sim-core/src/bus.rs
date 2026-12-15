@@ -1,8 +1,8 @@
 //! System bus: device trait, access widths, faults and the MMIO address router.
 
+use crate::clock::{ClockHandle, VirtualClock};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use crate::clock::{ClockHandle, VirtualClock};
 use core::any::Any;
 
 /// Width of a single bus access.
@@ -285,12 +285,29 @@ impl SystemBus {
         if self.regions.len() >= MAX_DEVICES {
             return Err(MapError::TooManyDevices);
         }
-        if let Some(r) = self.regions.iter().find(|r| base <= r.last && r.base <= last) {
+        if let Some(r) = self
+            .regions
+            .iter()
+            .find(|r| base <= r.last && r.base <= last)
+        {
             let other = r.device.as_ref().map_or("?", |d| d.name());
-            return Err(MapError::Overlap { name, base, size, other });
+            return Err(MapError::Overlap {
+                name,
+                base,
+                size,
+                other,
+            });
         }
         let idx = self.regions.partition_point(|r| r.base < base);
-        self.regions.insert(idx, Region { base, last, device: Some(device), irq: None });
+        self.regions.insert(
+            idx,
+            Region {
+                base,
+                last,
+                device: Some(device),
+                irq: None,
+            },
+        );
         self.last_hit = 0;
         self.reindex();
         Ok(())
@@ -313,7 +330,11 @@ impl SystemBus {
             }
         }
         // Tick everything once at the next advance so IRQ levels are known.
-        self.dirty = if self.regions.len() == 64 { u64::MAX } else { (1 << self.regions.len()) - 1 };
+        self.dirty = if self.regions.len() == 64 {
+            u64::MAX
+        } else {
+            (1 << self.regions.len()) - 1
+        };
     }
 
     #[inline]
@@ -436,12 +457,20 @@ impl SystemBus {
         while c != 0 {
             let i = c.trailing_zeros() as usize;
             c &= c - 1;
-            if let Some(ic) = self.regions[i].device.as_mut().and_then(|d| d.as_interrupt_controller()) {
+            if let Some(ic) = self.regions[i]
+                .device
+                .as_mut()
+                .and_then(|d| d.as_interrupt_controller())
+            {
                 ic.update_lines(self.lines);
                 mip |= ic.mip();
             }
         }
-        Advance { mip, lines: self.lines, cold_reset }
+        Advance {
+            mip,
+            lines: self.lines,
+            cold_reset,
+        }
     }
 
     fn tick_device(&mut self, i: usize, now: u64) -> bool {
@@ -453,7 +482,9 @@ impl SystemBus {
                 self.regions[i].device = Some(dev);
             }
         }
-        let Some(dev) = self.regions[i].device.as_mut() else { return false };
+        let Some(dev) = self.regions[i].device.as_mut() else {
+            return false;
+        };
         let irq = dev.tick(now);
         let reset = dev.take_system_request() == Some(SystemRequest::ColdReset);
         let next = dev.next_event();
@@ -503,10 +534,14 @@ impl SystemBus {
         if len == 0 {
             return true;
         }
-        let Some(end) = addr.checked_add(len - 1) else { return false };
+        let Some(end) = addr.checked_add(len - 1) else {
+            return false;
+        };
         let mut cur = addr;
         loop {
-            let Some(i) = self.find(cur) else { return false };
+            let Some(i) = self.find(cur) else {
+                return false;
+            };
             let last = self.regions[i].last;
             if last >= end {
                 return true;
@@ -533,17 +568,28 @@ impl SystemBus {
     /// [`SystemBus::advance`].
     pub fn device_mut<T: Any>(&mut self) -> Option<&mut T> {
         let i = self.regions.iter_mut().position(|r| {
-            r.device.as_mut().and_then(|d| d.as_any_mut()).is_some_and(|a| a.is::<T>())
+            r.device
+                .as_mut()
+                .and_then(|d| d.as_any_mut())
+                .is_some_and(|a| a.is::<T>())
         })?;
         self.dirty |= 1 << i;
-        self.regions[i].device.as_mut()?.as_any_mut()?.downcast_mut::<T>()
+        self.regions[i]
+            .device
+            .as_mut()?
+            .as_any_mut()?
+            .downcast_mut::<T>()
     }
 
     /// Iterate over the memory map as `(base, size, name)`.
     pub fn memory_map(&self) -> impl Iterator<Item = (u32, u32, &'static str)> + '_ {
-        self.regions
-            .iter()
-            .map(|r| (r.base, r.last - r.base + 1, r.device.as_ref().map_or("?", |d| d.name())))
+        self.regions.iter().map(|r| {
+            (
+                r.base,
+                r.last - r.base + 1,
+                r.device.as_ref().map_or("?", |d| d.name()),
+            )
+        })
     }
 }
 

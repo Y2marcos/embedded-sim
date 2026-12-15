@@ -63,7 +63,12 @@ impl Machine {
     /// Wire a CPU to a bus. The bus clock is synchronised to the CPU.
     pub fn new(cpu: Cpu, mut bus: SystemBus) -> Self {
         let a = bus.advance(cpu.cycles());
-        let mut m = Self { cpu, bus, sleeping: false, stats: MachineStats::default() };
+        let mut m = Self {
+            cpu,
+            bus,
+            sleeping: false,
+            stats: MachineStats::default(),
+        };
         m.cpu.csrs.mip = a.mip;
         m
     }
@@ -163,7 +168,12 @@ impl Machine {
         while self.cpu.cycles() < max_cycles {
             match self.step_until(max_cycles) {
                 StepOutcome::Halted => return RunExit::WfiHalt { pc: self.cpu.pc },
-                StepOutcome::Lockup(cause) => return RunExit::Lockup { pc: self.cpu.pc, cause },
+                StepOutcome::Lockup(cause) => {
+                    return RunExit::Lockup {
+                        pc: self.cpu.pc,
+                        cause,
+                    }
+                }
                 _ => {}
             }
         }

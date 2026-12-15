@@ -44,4 +44,31 @@ fn hot_loop_does_not_allocate() {
     assert!(matches!(exit, RunExit::WfiHalt { .. }), "{exit:?}");
     assert!(m.cpu.csrs.minstret > 4_000);
     assert_eq!(after - before, 0, "allocations during Machine::run");
+
+    // Interrupt-heavy firmware: scheduler, CLINT, PLIC, nesting, fast-forward.
+    let mut m = Board::build(BoardConfig::default()).expect("board");
+    load_elf(&mut m, include_bytes!("fixtures/irq_nested.elf")).expect("load");
+    let uart = m.bus.device_mut::<sim_peripherals::Uart>().expect("uart");
+    uart.schedule_rx(10_000, b"x");
+    uart.schedule_rx(400_000, b"y");
+    let before = ALLOCS.load(Ordering::Relaxed);
+    let exit = m.run(5_000_000);
+    let after = ALLOCS.load(Ordering::Relaxed);
+    assert!(matches!(exit, RunExit::WfiHalt { .. }), "{exit:?}");
+    assert_eq!(m.stats().external_irqs, 2);
+    assert_eq!(after - before, 0, "allocations during interrupt-driven run");
+
+    // DMA bus mastering and the watchdog cold reset path.
+    for elf in [
+        &include_bytes!("fixtures/dma.elf")[..],
+        &include_bytes!("fixtures/watchdog.elf")[..],
+    ] {
+        let mut m = Board::build(BoardConfig::default()).expect("board");
+        load_elf(&mut m, elf).expect("load");
+        let before = ALLOCS.load(Ordering::Relaxed);
+        let exit = m.run(5_000_000);
+        let after = ALLOCS.load(Ordering::Relaxed);
+        assert!(matches!(exit, RunExit::WfiHalt { .. }), "{exit:?}");
+        assert_eq!(after - before, 0, "allocations during DMA / watchdog run");
+    }
 }

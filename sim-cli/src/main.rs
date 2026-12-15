@@ -47,7 +47,7 @@ struct RunArgs {
     fault_script: Option<PathBuf>,
 }
 
-/// Exit codes: 0 = firmware halted (wfi with interrupts disabled),
+/// Exit codes: 0 = firmware halted (asleep in wfi with nothing left to wake it),
 /// 2 = cycle limit reached, 3 = CPU lockup, 1 = usage/load error.
 fn main() -> ExitCode {
     let Cli {
@@ -82,7 +82,7 @@ fn run_cmd(args: RunArgs) -> Result<ExitCode, Box<dyn std::error::Error>> {
         std::fs::read(&args.elf).map_err(|e| format!("cannot read {}: {e}", args.elf.display()))?;
     let mut machine = Board::build(BoardConfig {
         uart_backend: Some(Box::new(StdoutBackend)),
-        capture_uart: false,
+        ..BoardConfig::default()
     })?;
     let loaded = load_elf(&mut machine, &image)?;
     eprintln!(
@@ -116,7 +116,7 @@ fn run_cmd(args: RunArgs) -> Result<ExitCode, Box<dyn std::error::Error>> {
 
     let (what, code) = match report.exit {
         RunExit::WfiHalt { pc } => (
-            format!("halted (wfi, interrupts disabled) at {pc:#010x}"),
+            format!("halted (asleep in wfi, nothing left to wake it) at {pc:#010x}"),
             0,
         ),
         RunExit::CycleLimit => ("cycle limit reached".to_string(), 2),

@@ -421,12 +421,17 @@ mod tests {
     #[test]
     fn scheduled_rx_arrives_on_time() {
         let mut u = Uart::new(3);
-        u.write(reg::CTRL, Word, ctrl::TXEN | ctrl::RXEN | ctrl::RXIE).expect("w");
+        u.write(reg::CTRL, Word, ctrl::TXEN | ctrl::RXEN | ctrl::RXIE)
+            .expect("w");
         u.schedule_rx(500, b"ok");
         assert_eq!(u.next_event(), Some(500));
         assert_eq!(u.tick(499), None);
         assert_eq!(u.tick(500), Some(3));
-        assert_eq!(u.next_event(), Some(660), "second byte one frame (160 cycles) later");
+        assert_eq!(
+            u.next_event(),
+            Some(660),
+            "second byte one frame (160 cycles) later"
+        );
         assert_eq!(u.read(reg::DATA, Word), Ok(u32::from(b'o')));
         assert_eq!(u.tick(660), Some(3));
         assert_eq!(u.read(reg::DATA, Word), Ok(u32::from(b'k')));
