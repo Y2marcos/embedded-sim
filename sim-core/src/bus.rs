@@ -632,7 +632,7 @@ impl SystemBus {
                 let i = work.trailing_zeros() as usize;
                 work &= work - 1;
                 if let Some(c) = self.tick_device(i, now) {
-                    if reset.map_or(true, |r| c.rank() > r.rank()) {
+                    if reset.is_none_or(|r| c.rank() > r.rank()) {
                         reset = Some(c);
                     }
                 }

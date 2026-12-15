@@ -1,0 +1,22 @@
+{
+  // Starts `embsim run <elf> --gdb` in the background for launch.json.
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "embsim: GDB server",
+      "type": "shell",
+      "command": "cargo run --release -q -p sim-cli -- run ${config:embsim.firmware} --gdb --gdb-port 3333",
+      "isBackground": true,
+      "problemMatcher": {
+        "owner": "embsim",
+        "pattern": { "regexp": "^embsim: error: (.*)$", "message": 1 },
+        "background": {
+          "activeBegins": true,
+          "beginsPattern": "^\\[embsim\\] loaded ",
+          "endsPattern": "^\\[embsim\\] GDB server listening"
+        }
+      },
+      "presentation": { "reveal": "always", "panel": "dedicated" }
+    }
+  ]
+}

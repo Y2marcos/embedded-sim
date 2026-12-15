@@ -1,0 +1,9 @@
+# OTA bootloader demo: cut power half-way through programming the commit
+# (magic) word of the v2 image, the 145th flash program operation. The
+# bootloader must fall back to v1, which installs v2 again.
+seed = 7
+[[fault]]
+kind = "brownout"
+on = "flash_program"
+occurrence = 145
+progress = 0.5

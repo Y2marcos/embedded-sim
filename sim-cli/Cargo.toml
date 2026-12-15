@@ -24,3 +24,7 @@ clap.workspace = true
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "mips"
+harness = false

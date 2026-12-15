@@ -1,6 +1,9 @@
 # embsim: deterministic RISC-V embedded system simulator
 
-Runs unmodified bare-metal **RV32IMC** ELF firmware on a virtual MCU board.
+[![CI](https://github.com/Y2marcos/embedded-sim/actions/workflows/ci.yml/badge.svg)](https://github.com/Y2marcos/embedded-sim/actions/workflows/ci.yml)
+
+Runs unmodified bare-metal **RV32IMAC** ELF firmware on a virtual MCU board,
+including a stock FreeRTOS kernel.
 All timing comes from a virtual cycle counter, so every run of the same
 image is bit-for-bit identical.
 
@@ -12,14 +15,15 @@ image is bit-for-bit identical.
 | 2 | Event scheduler, CLINT, PLIC, WFI fast-forward, DMA, IWDG | done |
 | 3 | NOR flash physics, TOML fault injection | done |
 | 4 | CoW snapshots, deterministic replay, GDB RSP server with reverse execution | done |
+| + | A extension and Zicntr counters (FreeRTOS runs), UART socket links between boards, read/access watchpoints, OTA bootloader demo, VS Code setup, CI and benchmark | done |
 
 ## Workspace
 
 | Crate | Contents |
 |-------|----------|
-| `sim-core` | `Cpu` (RV32IMC, M-mode CSRs, precise traps and interrupts), `decode` (compressed instructions expanded to base ops), `DecodeCache` (halfword-indexed, range invalidation), `BusDevice` / `SystemBus`, `VirtualClock` (BinaryHeap event scheduler), `Machine` run loop with `wfi` fast-forward and cold reset. `no_std` + `alloc` with `--no-default-features` (builds for `riscv32imc-unknown-none-elf`). |
+| `sim-core` | `Cpu` (RV32IMAC, M-mode CSRs, `cycle`/`time`/`instret` counters, precise traps and interrupts), `decode` (compressed instructions expanded to base ops), `DecodeCache` (halfword-indexed, range invalidation), `BusDevice` / `SystemBus`, `VirtualClock` (BinaryHeap event scheduler), `Machine` run loop with `wfi` fast-forward and cold reset. `no_std` + `alloc` with `--no-default-features` (builds for `riscv32imc-unknown-none-elf`). |
 | `sim-peripherals` | `Sram` (4 KiB dirty-page bitmap), `Uart` (16-byte FIFOs, baud timing, IRQ, scripted RX), `Clint`, `Plic`, `Dma` (4 channels, bus master, flow control), `Iwdg`, NOR `Flash` controller, `SysCtl` (reset cause), `faults` (TOML scripts + injector), reference `Board`. |
-| `sim-debug` | GDB remote serial protocol server: breakpoints, write watchpoints, registers and memory, single step, reverse step/continue, `monitor rewind`/`fault brownout`/`stats`. |
+| `sim-debug` | GDB remote serial protocol server: breakpoints, write/read/access watchpoints, registers and memory, single step, reverse step/continue, `monitor rewind`/`fault brownout`/`stats`. |
 | `sim-cli` | `embsim` binary, ELF loader (`object`), traced run loop. |
 
 ## Memory map
@@ -69,8 +73,10 @@ gdb-multiarch sim-cli/tests/fixtures/hello_c.elf \
     -ex 'set architecture riscv:rv32' -ex 'target remote :3333'
 ```
 
-Inside GDB, `break`, `watch`, `stepi`, `continue`, `reverse-stepi` and
-`reverse-continue` work as usual. Monitor commands:
+Inside GDB, `break`, `stepi`, `continue`, `reverse-stepi` and
+`reverse-continue` work as usual, as do `watch`, `rwatch` and `awatch`
+(write, read and access watchpoints; write watchpoints also catch DMA).
+Monitor commands:
 
 | Command | Effect |
 |---------|--------|
@@ -81,6 +87,46 @@ Inside GDB, `break`, `watch`, `stepi`, `continue`, `reverse-stepi` and
 The debugger records its own interventions (memory and register writes,
 brownouts) with their timeline position and replays them when you go back
 and forward again, so the replayed run is the one you saw.
+
+Linking two boards over UART0 (Unix domain sockets): one side listens, the
+other connects. UART0 output also goes to each process's stdout.
+
+```sh
+embsim run sim-cli/tests/fixtures/link_pong.elf --uart-listen /tmp/uart.sock --uart-log pong.rxlog &
+embsim run sim-cli/tests/fixtures/link_ping.elf --uart-socket /tmp/uart.sock
+# Reproduce the pong board's run alone, bit for bit, from what it received:
+embsim run sim-cli/tests/fixtures/link_pong.elf --uart-replay pong.rxlog
+```
+
+Received bytes reach UART0 at the current virtual cycle, at the UART's baud
+rate. A board asleep with nothing else to wake it waits for its peer instead
+of halting. Host I/O timing makes a linked run itself non-deterministic, which
+is what `--uart-log` / `--uart-replay` are for.
+
+OTA bootloader demo (`firmware/ota_boot/`): a bootloader boots the newest
+valid image of two flash slots; app v1 installs v2 into slot B (payload, then
+header, commit word last) and resets. Cut the power while the commit word is
+being programmed and watch it fall back to v1 and finish the update:
+
+```sh
+embsim run sim-cli/tests/fixtures/ota_boot.elf --fault-script firmware/faults/ota_boot_commit.toml
+```
+
+`sim-cli/tests/ota_boot.rs` sweeps the power cut across the sector erase and
+every stage of programming; every run must end in v2 without bricking.
+
+FreeRTOS: `firmware/freertos/` builds the upstream kernel (pinned commit,
+`RV32I_CLINT_no_extensions` port) with tasks, a queue, a mutex and a software
+timer; it runs unmodified (`sim-cli/tests/fixtures/freertos.elf`).
+
+VS Code: `.vscode/launch.json` (C/C++ extension + `gdb-multiarch`) starts
+`embsim --gdb` through a background task and attaches. Choose the ELF with
+`embsim.firmware` in `.vscode/settings.json`. In the Debug Console use
+`-exec monitor stats`, `-exec monitor rewind 10000`, `-exec reverse-stepi`.
+
+Benchmark: `cargo bench -p sim-cli --bench mips` prints host MIPS for a
+compute kernel (with and without snapshots), FreeRTOS and the atomics test;
+CI publishes the table in the job summary.
 
 `firmware/` holds the test firmware sources; `firmware/build.sh` rebuilds the
 fixtures with clang + lld.
@@ -126,3 +172,9 @@ fixtures with clang + lld.
 * **Breakpoints** are checked against the pc before each step rather than
   patched into memory as `ebreak`, so they work in flash and never change
   the firmware image or the decode cache.
+* **Atomics and counters.** `lr.w`/`sc.w` keep a reservation (cleared by
+  traps and saved in snapshots); AMOs are a single read-modify-write on the
+  bus and report store/AMO faults. `time`/`timeh` read the CLINT's `mtime`;
+  the hpm counters, `mcountinhibit` and `mstatush` read as zero.
+* **Tracing** (`--trace`) steps exactly like an untraced run (tested for
+  every fixture) and also logs interrupts, sleep fast-forwards and resets.

@@ -1,0 +1,33 @@
+{
+  // Debug firmware in the simulator from VS Code. Pick the ELF with
+  // "embsim.firmware" in .vscode/settings.json.
+  // Needs the C/C++ extension (ms-vscode.cpptools) and gdb-multiarch
+  // (or another RISC-V capable GDB: set miDebuggerPath).
+  // In the Debug Console, simulator commands work with -exec, e.g.
+  //   -exec monitor stats
+  //   -exec monitor fault brownout
+  //   -exec monitor rewind 10000
+  //   -exec reverse-stepi
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "embsim: debug firmware",
+      "type": "cppdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/${config:embsim.firmware}",
+      "cwd": "${workspaceFolder}",
+      "MIMode": "gdb",
+      "miDebuggerPath": "gdb-multiarch",
+      "miDebuggerServerAddress": "localhost:3333",
+      "preLaunchTask": "embsim: GDB server",
+      "stopAtEntry": true,
+      "setupCommands": [
+        { "text": "set architecture riscv:rv32", "ignoreFailures": false },
+        { "text": "set remotetimeout 30", "ignoreFailures": true }
+      ],
+      "postRemoteConnectCommands": [
+        { "text": "break main", "ignoreFailures": true }
+      ]
+    }
+  ]
+}

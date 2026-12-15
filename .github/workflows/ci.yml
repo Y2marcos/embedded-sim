@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  test:
+    name: Test, clippy, fmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+          targets: riscv32imc-unknown-none-elf
+      - uses: Swatinem/rust-cache@v2
+      - name: rustfmt
+        run: cargo fmt --all --check
+      - name: clippy (workspace)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: clippy (sim-core, no_std, bare-metal RISC-V target)
+        run: cargo clippy -p sim-core --no-default-features --target riscv32imc-unknown-none-elf -- -D warnings
+      - name: tests
+        run: cargo test --workspace
+
+  msrv:
+    name: MSRV (1.85)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.85
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace
+
+  firmware:
+    name: Firmware sources build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install clang and lld
+        run: sudo apt-get update -q && sudo apt-get install -y -q clang lld llvm
+      - name: Build test firmware
+        run: sh firmware/build.sh
+      - name: Build the OTA bootloader demo
+        run: sh firmware/ota_boot/build.sh
+      - name: Build FreeRTOS demo against the pinned upstream kernel
+        run: sh firmware/freertos/build.sh
+
+  bench:
+    name: Throughput benchmark
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo bench (results in the job summary)
+        run: cargo bench -p sim-cli --bench mips
+        env:
+          EMBSIM_BENCH_RUNS: "7"

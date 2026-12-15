@@ -114,7 +114,7 @@ fn traps_record_cause_tval_and_status() {
         assert_eq!(mstatus & 0x1800, 0x1800, "MPP = M");
     }
     assert_eq!(m.cpu.reg(14), 0, "x0 is hard-wired to zero");
-    assert_eq!(m.cpu.reg(15), 0x4000_1104, "misa = RV32IMC");
+    assert_eq!(m.cpu.reg(15), 0x4000_1105, "misa = RV32IMAC");
     assert_eq!(m.cpu.reg(16) & 0x8, 0x8, "mret restored MIE");
     assert_eq!(m.stats().traps, 9);
     // The faulting store to flash did not change it.

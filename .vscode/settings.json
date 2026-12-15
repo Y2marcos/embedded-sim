@@ -1,0 +1,5 @@
+{
+  // Firmware ELF used by the "embsim: debug firmware" launch configuration
+  // (relative to the workspace), e.g. sim-cli/tests/fixtures/ota_boot.elf.
+  "embsim.firmware": "sim-cli/tests/fixtures/hello_c.elf"
+}

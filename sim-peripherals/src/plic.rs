@@ -76,7 +76,7 @@ impl Plic {
             let id = cand.trailing_zeros();
             cand &= cand - 1;
             let p = self.priority[id as usize];
-            if p > self.threshold && best.map_or(true, |(_, bp)| p > bp) {
+            if p > self.threshold && best.is_none_or(|(_, bp)| p > bp) {
                 best = Some((id, p));
             }
         }
