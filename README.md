@@ -3,7 +3,8 @@
 [![CI](https://github.com/Y2marcos/embedded-sim/actions/workflows/ci.yml/badge.svg)](https://github.com/Y2marcos/embedded-sim/actions/workflows/ci.yml)
 
 Runs unmodified bare-metal **RV32IMAC** ELF firmware on a virtual MCU board,
-including a stock FreeRTOS kernel.
+including stock FreeRTOS and Zephyr kernels, at about 150 MIPS on one host
+core.
 All timing comes from a virtual cycle counter, so every run of the same
 image is bit-for-bit identical.
 
@@ -16,13 +17,17 @@ image is bit-for-bit identical.
 | 3 | NOR flash physics, TOML fault injection | done |
 | 4 | CoW snapshots, deterministic replay, GDB RSP server with reverse execution | done |
 | + | A extension and Zicntr counters (FreeRTOS runs), UART socket links between boards, read/access watchpoints, OTA bootloader demo, VS Code setup, CI and benchmark | done |
+| 3rd round | 4x faster interpreter, Zephyr board support, GPIO/SPI/I2C with sensor models, ns16550 UART1, lockstep multi-board mesh, user guide, examples, release packaging | done |
+
+New here? Start with the [user guide](docs/guide.md) and the
+[firmware template](examples/template/).
 
 ## Workspace
 
 | Crate | Contents |
 |-------|----------|
 | `sim-core` | `Cpu` (RV32IMAC, M-mode CSRs, `cycle`/`time`/`instret` counters, precise traps and interrupts), `decode` (compressed instructions expanded to base ops), `DecodeCache` (halfword-indexed, range invalidation), `BusDevice` / `SystemBus`, `VirtualClock` (BinaryHeap event scheduler), `Machine` run loop with `wfi` fast-forward and cold reset. `no_std` + `alloc` with `--no-default-features` (builds for `riscv32imc-unknown-none-elf`). |
-| `sim-peripherals` | `Sram` (4 KiB dirty-page bitmap), `Uart` (16-byte FIFOs, baud timing, IRQ, scripted RX), `Clint`, `Plic`, `Dma` (4 channels, bus master, flow control), `Iwdg`, NOR `Flash` controller, `SysCtl` (reset cause), `faults` (TOML scripts + injector), reference `Board`. |
+| `sim-peripherals` | `Sram` (4 KiB dirty-page bitmap), `Uart` (16-byte FIFOs, baud timing, IRQ, scripted RX), `Clint`, `Plic`, `Dma` (4 channels, bus master, flow control), `Iwdg`, NOR `Flash` controller, `SysCtl` (reset cause), `Gpio`, `Spi` + accelerometer, `I2c` + temperature sensor and EEPROM, `Ns16550` (UART1), `faults` (TOML scripts + injector), `mesh` (lockstep multi-board), reference `Board`. |
 | `sim-debug` | GDB remote serial protocol server: breakpoints, write/read/access watchpoints, registers and memory, single step, reverse step/continue, `monitor rewind`/`fault brownout`/`stats`. |
 | `sim-cli` | `embsim` binary, ELF loader (`object`), traced run loop. |
 
@@ -34,11 +39,15 @@ image is bit-for-bit identical.
 | Flash controller | `0x0808_0000` | 4 KiB, PLIC source 3 |
 | SRAM | `0x2000_0000` | 128 KiB |
 | CLINT | `0x0200_0000` | 64 KiB (`msip`, `mtimecmp` at `+0x4000`, `mtime` at `+0xBFF8`) |
-| PLIC | `0x0C00_0000` | 64 MiB (sources 1..31, one M-mode context) |
+| PLIC | `0x0C00_0000` | 64 MiB (sources 1..31, one M-mode context; 32..1023 read as zero) |
 | UART0 | `0x4000_0000` | 4 KiB, PLIC source 1 |
 | DMA | `0x4000_1000` | 4 KiB, PLIC source 2 |
 | IWDG | `0x4000_2000` | 4 KiB, cold reset on underflow |
+| GPIO | `0x4000_3000` | 4 KiB, 32 pins, PLIC source 4 |
 | SYSCTL | `0x4000_4000` | 4 KiB, reset cause and software reset |
+| SPI0 | `0x4000_5000` | 4 KiB, accelerometer on CS0, PLIC source 5 |
+| I2C0 | `0x4000_6000` | 4 KiB, temperature sensor `0x48`, EEPROM `0x50`, PLIC source 6 |
+| UART1 (ns16550) | `0x4000_7000` | 4 KiB, registers 4 bytes apart, PLIC source 7 |
 | Fault injector | `0x4000_F000` | only mapped when a fault script is installed |
 
 Register maps are documented at the top of each device's source file.
@@ -119,14 +128,58 @@ FreeRTOS: `firmware/freertos/` builds the upstream kernel (pinned commit,
 `RV32I_CLINT_no_extensions` port) with tasks, a queue, a mutex and a software
 timer; it runs unmodified (`sim-cli/tests/fixtures/freertos.elf`).
 
+GPIO and sensors (`firmware/sensors/`): drive an input pin at a virtual
+cycle with `--gpio PIN=LEVEL@CYCLE` (repeatable). Sensor readings are set by
+the host API (`Accelerometer::set`, `TempSensor::set_millicelsius`), never by
+host clocks:
+
+```sh
+embsim run sim-cli/tests/fixtures/sensors.elf --gpio 1=1@40000
+```
+
+Lockstep mesh: several boards in one process on one virtual clock, UART0s
+linked in pairs. A byte sent at cycle `c` arrives at `c + latency`; the
+latency is also the lockstep quantum, so the whole mesh replays bit for bit
+without logs. Output lines are prefixed with the board number.
+
+```sh
+embsim mesh sim-cli/tests/fixtures/link_ping.elf sim-cli/tests/fixtures/link_pong.elf --latency 200
+embsim mesh a.elf b.elf c.elf d.elf --link 0-1 --link 2-3   # links are point to point
+```
+
+Zephyr: `zephyr/` is an out-of-tree board (`embsim_rv32`) and SoC. Build any
+Zephyr app for it with the host clang/lld (no Zephyr SDK needed); the console
+is the ns16550 UART1:
+
+```sh
+west build -b embsim_rv32 samples/synchronization -- \
+    -DBOARD_ROOT=/path/to/embedded-sim/zephyr -DSOC_ROOT=/path/to/embedded-sim/zephyr \
+    -DZEPHYR_TOOLCHAIN_VARIANT=host/llvm -DCONFIG_LLVM_USE_LLD=y
+embsim run build/zephyr/zephyr.elf
+```
+
+`zephyr/build-samples.sh` rebuilds the checked-in `hello_world`,
+`synchronization` and `philosophers` fixtures from a pinned Zephyr commit;
+CI checks they come out byte-identical.
+
 VS Code: `.vscode/launch.json` (C/C++ extension + `gdb-multiarch`) starts
 `embsim --gdb` through a background task and attaches. Choose the ELF with
 `embsim.firmware` in `.vscode/settings.json`. In the Debug Console use
 `-exec monitor stats`, `-exec monitor rewind 10000`, `-exec reverse-stepi`.
+The tasks `embsim: run Zephyr sample` and `embsim: Zephyr tests` (Terminal >
+Run Task) run the Zephyr fixtures and their tests.
 
 Benchmark: `cargo bench -p sim-cli --bench mips` prints host MIPS for a
 compute kernel (with and without snapshots), FreeRTOS and the atomics test;
-CI publishes the table in the job summary.
+CI publishes the table in the job summary. On one core of the development
+container:
+
+| Workload | Before round 3 | Now |
+|----------|---------------:|----:|
+| compute | 37 | 148 |
+| compute + snapshots | 25 | 144 |
+| FreeRTOS | 19 | 72 |
+| atomics | 18 | 50 |
 
 `firmware/` holds the test firmware sources; `firmware/build.sh` rebuilds the
 fixtures with clang + lld.
@@ -176,5 +229,11 @@ fixtures with clang + lld.
   traps and saved in snapshots); AMOs are a single read-modify-write on the
   bus and report store/AMO faults. `time`/`timeh` read the CLINT's `mtime`;
   the hpm counters, `mcountinhibit` and `mstatush` read as zero.
+* **Fast path.** `Machine::run` executes bursts of instructions back to
+  back while no device needs servicing: SRAM and flash reads are marked
+  passive so they do not dirty the bus, and `SystemBus::advance` returns a
+  cached interrupt state when nothing changed and no deadline is due. The
+  debugger and `--trace` still use single `step()`s, and the golden outputs
+  of every fixture (cycles, instructions, UART bytes) are unchanged.
 * **Tracing** (`--trace`) steps exactly like an untraced run (tested for
   every fixture) and also logs interrupts, sleep fast-forwards and resets.

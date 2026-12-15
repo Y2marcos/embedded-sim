@@ -7,11 +7,15 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 rust-version = "1.85"
+repository = "https://github.com/Y2marcos/embedded-sim"
+readme = "README.md"
+keywords = ["risc-v", "emulator", "embedded", "simulator", "deterministic"]
+categories = ["emulators", "embedded", "development-tools::debugging"]
 
 [workspace.dependencies]
-sim-core = { path = "sim-core", default-features = false }
-sim-peripherals = { path = "sim-peripherals" }
-sim-debug = { path = "sim-debug" }
+sim-core = { path = "sim-core", version = "0.1.0", default-features = false }
+sim-peripherals = { path = "sim-peripherals", version = "0.1.0" }
+sim-debug = { path = "sim-debug", version = "0.1.0" }
 thiserror = { version = "2", default-features = false }
 object = { version = "0.41", default-features = false, features = ["read_core", "elf", "std"] }
 clap = { version = "4", features = ["derive"] }

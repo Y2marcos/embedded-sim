@@ -51,6 +51,13 @@ jobs:
         run: sh firmware/ota_boot/build.sh
       - name: Build FreeRTOS demo against the pinned upstream kernel
         run: sh firmware/freertos/build.sh
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build and run the firmware template example
+        run: |
+          make -C examples/template CC=clang
+          cargo run --release -q -p sim-cli -- run examples/template/blinky.elf \
+              --gpio 1=1@3000000 --gpio 1=0@3100000 | tee template.out
+          grep -q "10 blinks, 1 button press" template.out
 
   bench:
     name: Throughput benchmark

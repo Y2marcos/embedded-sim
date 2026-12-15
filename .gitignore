@@ -1,2 +1,4 @@
 /target
 *.o
+/examples/template/*.elf
+/examples/zephyr-app/build/
