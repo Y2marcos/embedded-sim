@@ -37,6 +37,7 @@ pub mod faults;
 pub mod flash;
 pub mod iwdg;
 mod mem;
+pub mod mesh;
 pub mod plic;
 mod regs;
 pub mod sram;

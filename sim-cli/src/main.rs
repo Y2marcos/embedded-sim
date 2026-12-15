@@ -29,6 +29,46 @@ struct Cli {
 enum Command {
     /// Load an ELF image and run it.
     Run(RunArgs),
+    /// Run several boards in lockstep on one virtual clock, with UART0s
+    /// linked in pairs. Fully deterministic.
+    Mesh(MeshArgs),
+}
+
+#[derive(clap::Args)]
+struct MeshArgs {
+    /// One ELF per board (board 0, 1, ...).
+    #[arg(required = true, num_args = 1..)]
+    elves: Vec<PathBuf>,
+    /// Link UART0 of two boards, e.g. `--link 0-1` (repeatable). Default
+    /// with exactly two boards: 0-1.
+    #[arg(long = "link", value_name = "A-B")]
+    links: Vec<String>,
+    /// Cycles from a byte leaving one board to arriving at its peer (also
+    /// the lockstep quantum).
+    #[arg(long, default_value_t = sim_peripherals::mesh::DEFAULT_LATENCY)]
+    latency: u64,
+    /// Stop after this many cycles of shared virtual time.
+    #[arg(long, default_value_t = 100_000_000)]
+    max_cycles: u64,
+}
+
+/// Writes a board's UART0 output to stdout, each line prefixed with `[n] `.
+struct Prefixed {
+    board: usize,
+    line: Vec<u8>,
+}
+
+impl UartBackend for Prefixed {
+    fn transmit(&mut self, byte: u8, _cycle: u64) {
+        self.line.push(byte);
+        if byte == b'\n' {
+            let mut out = std::io::stdout().lock();
+            let _ = write!(out, "[{}] ", self.board);
+            let _ = out.write_all(&self.line);
+            let _ = out.flush();
+            self.line.clear();
+        }
+    }
 }
 
 #[derive(clap::Args)]
@@ -80,10 +120,11 @@ impl UartBackend for Tee {
 /// Exit codes: 0 = firmware halted (asleep in wfi with nothing left to wake it),
 /// 2 = cycle limit reached, 3 = CPU lockup, 1 = usage/load error.
 fn main() -> ExitCode {
-    let Cli {
-        command: Command::Run(args),
-    } = Cli::parse();
-    match run_cmd(args) {
+    let result = match Cli::parse().command {
+        Command::Run(args) => run_cmd(args),
+        Command::Mesh(args) => mesh_cmd(args),
+    };
+    match result {
         Ok(code) => code,
         Err(e) => {
             eprintln!("embsim: error: {e}");
@@ -230,4 +271,61 @@ fn serve_gdb(machine: Machine, port: u16) -> Result<ExitCode, Box<dyn std::error
         dbg.machine.cycles()
     );
     Ok(ExitCode::SUCCESS)
+}
+
+fn mesh_cmd(args: MeshArgs) -> Result<ExitCode, Box<dyn std::error::Error>> {
+    use sim_peripherals::mesh::{tap, Mesh};
+    let mut mesh = Mesh::new(args.latency);
+    for (i, path) in args.elves.iter().enumerate() {
+        let image =
+            std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let (log, backend) = tap(Some(Box::new(Prefixed {
+            board: i,
+            line: Vec::new(),
+        })));
+        let mut m = Board::build(BoardConfig {
+            uart_backend: Some(backend),
+            ..BoardConfig::default()
+        })?;
+        load_elf(&mut m, &image)?;
+        mesh.add(m, log);
+        eprintln!("[embsim] board {i}: {}", path.display());
+    }
+    let links: Vec<String> = if args.links.is_empty() && args.elves.len() == 2 {
+        vec!["0-1".into()]
+    } else {
+        args.links
+    };
+    for l in &links {
+        let parse = || -> Option<(usize, usize)> {
+            let (a, b) = l.split_once('-')?;
+            Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+        };
+        let (a, b) = parse().ok_or_else(|| format!("bad --link {l:?}: expected A-B"))?;
+        mesh.link(a, b)?;
+        eprintln!("[embsim] link {a} <-> {b} ({} cycles)", args.latency);
+    }
+    let report = mesh.run(args.max_cycles);
+    std::io::stdout().flush()?;
+    let mut code = 0;
+    for (i, e) in report.exits.iter().enumerate() {
+        let what = match e {
+            RunExit::WfiHalt { pc } => format!("halted at {pc:#010x}"),
+            RunExit::CycleLimit => {
+                code = code.max(2);
+                "cycle limit reached".into()
+            }
+            RunExit::Lockup { pc, cause } => {
+                code = 3;
+                format!("LOCKUP at {pc:#010x}: {cause}")
+            }
+        };
+        let cycles = mesh.board(i).map_or(0, |m| m.cycles());
+        eprintln!("[embsim] board {i}: {what} ({cycles} cycles)");
+    }
+    eprintln!(
+        "[embsim] mesh: {} cycles of shared time, {} bytes over links",
+        report.cycles, report.bytes
+    );
+    Ok(ExitCode::from(code))
 }
