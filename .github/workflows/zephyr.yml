@@ -1,0 +1,27 @@
+# Rebuilds the Zephyr fixtures from the pinned Zephyr commit and fails if
+# they differ from the committed ones. Runs when the board files change.
+name: zephyr
+
+on:
+  workflow_dispatch:
+  push:
+    paths: ["zephyr/**", ".github/workflows/zephyr.yml"]
+  pull_request:
+    paths: ["zephyr/**", ".github/workflows/zephyr.yml"]
+
+jobs:
+  fixtures:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang-18 lld-18 llvm-18 ninja-build device-tree-compiler
+      - name: Put LLVM 18 on PATH
+        run: echo /usr/lib/llvm-18/bin >> "$GITHUB_PATH"
+      - name: Rebuild fixtures
+        run: ./zephyr/build-samples.sh
+      - name: Fixtures are reproducible
+        run: git diff --exit-code -- sim-cli/tests/fixtures
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Zephyr tests
+        run: cargo test -p sim-cli --test zephyr

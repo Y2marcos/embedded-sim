@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: Apache-2.0
+
+config SOC_FAMILY_EMBSIM
+	bool
+
+config SOC_FAMILY
+	default "embsim" if SOC_FAMILY_EMBSIM
+
+config SOC_EMBSIM_RV32
+	bool
+	select SOC_FAMILY_EMBSIM
+
+config SOC
+	default "embsim_rv32" if SOC_EMBSIM_RV32

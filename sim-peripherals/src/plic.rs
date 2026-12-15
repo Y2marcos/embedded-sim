@@ -9,6 +9,9 @@
 //! | `0x200000`      | priority threshold |
 //! | `0x200004`      | claim (read) / complete (write) |
 //!
+//! Priority, pending and enable bits of sources 32..=1023 read as zero and
+//! ignore writes, as on a real PLIC built with fewer sources.
+//!
 //! Gateways are level-sensitive: a source whose line is high becomes pending
 //! unless it is already pending or in service (claimed and not yet
 //! completed). `MEIP` is asserted while some enabled pending source has a
@@ -101,6 +104,12 @@ impl Plic {
             reg::PENDING => self.pending,
             reg::ENABLE => self.enable,
             reg::THRESHOLD => self.threshold,
+            // Sources 32..=1023 are not implemented: like a real PLIC with
+            // fewer sources, their priority, pending and enable bits are
+            // hardwired to zero (generic drivers sweep all of them).
+            r if r < reg::PENDING => 0,
+            r if r > reg::PENDING && r < reg::PENDING + 0x80 => 0,
+            r if r > reg::ENABLE && r < reg::ENABLE + 0x80 => 0,
             _ => return None,
         })
     }
@@ -133,7 +142,8 @@ impl BusDevice for Plic {
             reg::ENABLE => self.enable = v & !1,
             reg::THRESHOLD => self.threshold = v & 7,
             0 => {} // source 0 does not exist
-            _ => self.priority[(r / 4) as usize] = v & 7,
+            r if r < 4 * SOURCES as u32 => self.priority[(r / 4) as usize] = v & 7,
+            _ => {} // hardwired-zero bits of unimplemented sources
         }
         Ok(())
     }
@@ -218,6 +228,18 @@ mod tests {
         p.update_lines(0b1110);
         assert_eq!(p.read(reg::PENDING, Word), Ok(0b0100));
         assert_eq!(p.claim_counts()[2], 1);
+    }
+
+    #[test]
+    fn unimplemented_sources_are_hardwired_zero() {
+        let mut p = setup();
+        p.write(reg::ENABLE + 4, Word, u32::MAX)
+            .expect("enable word 1");
+        assert_eq!(p.read(reg::ENABLE + 4, Word).expect("read"), 0);
+        p.write(4 * 40, Word, 7).expect("priority 40");
+        assert_eq!(p.read(4 * 40, Word).expect("read"), 0);
+        assert_eq!(p.read(reg::PENDING + 4, Word).expect("read"), 0);
+        assert!(p.read(reg::ENABLE + 0x80, Word).is_err());
     }
 
     #[test]

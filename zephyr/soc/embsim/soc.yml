@@ -1,0 +1,4 @@
+family:
+- name: embsim
+  socs:
+  - name: embsim_rv32

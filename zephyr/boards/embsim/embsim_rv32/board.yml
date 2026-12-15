@@ -1,0 +1,6 @@
+board:
+  name: embsim_rv32
+  full_name: embsim reference board (RV32IMAC)
+  vendor: embsim
+  socs:
+    - name: embsim_rv32

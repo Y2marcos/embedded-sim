@@ -180,6 +180,7 @@ fn run_cmd(args: RunArgs) -> Result<ExitCode, Box<dyn std::error::Error>> {
     };
     let mut machine = Board::build(BoardConfig {
         uart_backend: Some(backend),
+        uart1_backend: Some(Box::new(StdoutBackend)),
         ..BoardConfig::default()
     })?;
     let loaded = load_elf(&mut machine, &image)?;

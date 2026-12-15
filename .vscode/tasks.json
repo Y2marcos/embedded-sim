@@ -17,6 +17,29 @@
         }
       },
       "presentation": { "reveal": "always", "panel": "dedicated" }
+    },
+    {
+      "label": "embsim: run Zephyr sample",
+      "type": "shell",
+      "command": "cargo run --release -q -p sim-cli -- run sim-cli/tests/fixtures/zephyr_${input:zephyrSample}.elf --max-cycles 60000000",
+      "problemMatcher": [],
+      "presentation": { "reveal": "always", "panel": "dedicated" }
+    },
+    {
+      "label": "embsim: Zephyr tests",
+      "type": "shell",
+      "command": "cargo test -p sim-cli --test zephyr",
+      "group": "test",
+      "problemMatcher": ["$rustc"]
+    }
+  ],
+  "inputs": [
+    {
+      "id": "zephyrSample",
+      "type": "pickString",
+      "description": "Zephyr sample",
+      "options": ["hello", "sync", "philosophers"],
+      "default": "sync"
     }
   ]
 }

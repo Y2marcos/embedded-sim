@@ -13,6 +13,7 @@
 //! | GPIO   | `0x4000_3000` | 4 KiB   | [`Gpio`], PLIC source 4 |
 //! | SYSCTL | `0x4000_4000` | 4 KiB   | [`SysCtl`] (reset cause, software reset) |
 //! | SPI0   | `0x4000_5000` | 4 KiB   | [`Spi`] + accelerometer, PLIC source 5 |
+//! | UART1  | `0x4000_7000` | 4 KiB   | [`Ns16550`] (16550-compatible, `reg-shift` 2), PLIC source 7 |
 //! | I2C0   | `0x4000_6000` | 4 KiB   | [`I2c`] + temperature sensor (`0x48`) + EEPROM (`0x50`), PLIC source 6 |
 //! | FAULT  | `0x4000_F000` | 4 KiB   | [`crate::faults::FaultInjector`], only when a fault script is installed |
 
@@ -22,6 +23,7 @@ use crate::flash::{Flash, FlashTiming, CTRL_BLOCK_SIZE, SECTOR_SIZE};
 use crate::gpio::Gpio;
 use crate::i2c::I2c;
 use crate::iwdg::Iwdg;
+use crate::ns16550::Ns16550;
 use crate::plic::Plic;
 use crate::spi::Spi;
 use crate::sram::Sram;
@@ -47,6 +49,9 @@ pub mod map {
     pub const I2C0_BASE: u32 = 0x4000_6000;
     pub const I2C0_SIZE: u32 = 0x1000;
     pub const I2C0_IRQ: u32 = 6;
+    pub const UART1_BASE: u32 = 0x4000_7000;
+    pub const UART1_SIZE: u32 = 0x1000;
+    pub const UART1_IRQ: u32 = 7;
     pub const SYSCTL_BASE: u32 = 0x4000_4000;
     pub const SYSCTL_SIZE: u32 = 0x1000;
     pub const FAULT_BASE: u32 = 0x4000_F000;
@@ -70,7 +75,9 @@ pub mod map {
 pub struct BoardConfig {
     /// Where UART0 output goes (e.g. [`crate::uart::StdoutBackend`]).
     pub uart_backend: Option<Box<dyn UartBackend>>,
-    /// Keep a copy of everything UART0 transmits (for tests).
+    /// Where UART1 (16550) output goes.
+    pub uart1_backend: Option<Box<dyn UartBackend>>,
+    /// Keep a copy of everything UART0 and UART1 transmit (for tests).
     pub capture_uart: bool,
     /// CPU cycles per `mtime` tick (default 1).
     pub mtime_divisor: u64,
@@ -82,6 +89,7 @@ impl Default for BoardConfig {
     fn default() -> Self {
         Self {
             uart_backend: None,
+            uart1_backend: None,
             capture_uart: false,
             mtime_divisor: 1,
             flash_timing: FlashTiming::default(),
@@ -142,6 +150,14 @@ impl Board {
             I2C0_SIZE,
             Box::new(I2c::new(clock.clone(), I2C0_IRQ)),
         )?;
+        let mut uart1 = Ns16550::new(clock.clone(), UART1_IRQ);
+        if let Some(b) = config.uart1_backend {
+            uart1 = uart1.with_backend(b);
+        }
+        if config.capture_uart {
+            uart1 = uart1.with_capture();
+        }
+        bus.map(UART1_BASE, UART1_SIZE, Box::new(uart1))?;
         bus.map(IWDG_BASE, IWDG_SIZE, Box::new(Iwdg::new(clock)))?;
         bus.map(SYSCTL_BASE, SYSCTL_SIZE, Box::new(SysCtl::new()))?;
 

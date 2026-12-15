@@ -1,0 +1,8 @@
+# Zephyr module for the embsim reference board (out of tree). The module
+# root is the repository root:
+#   cmake ... -DZEPHYR_EXTRA_MODULES=<repo> -DBOARD=embsim_rv32
+name: embsim
+build:
+  settings:
+    board_root: zephyr
+    soc_root: zephyr
