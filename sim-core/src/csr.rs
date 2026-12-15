@@ -16,7 +16,12 @@ pub mod addr {
     pub const MINSTRET: u16 = 0xB02;
     pub const MCYCLEH: u16 = 0xB80;
     pub const MINSTRETH: u16 = 0xB82;
+    pub const MSTATUSH: u16 = 0x310;
+    pub const MCOUNTINHIBIT: u16 = 0x320;
     pub const CYCLE: u16 = 0xC00;
+    pub const TIME: u16 = 0xC01;
+    pub const TIMEH: u16 = 0xC81;
+    pub const MCONFIGPTR: u16 = 0xF15;
     pub const INSTRET: u16 = 0xC02;
     pub const CYCLEH: u16 = 0xC80;
     pub const INSTRETH: u16 = 0xC82;
@@ -42,8 +47,19 @@ pub const MIP_MTIP: u32 = 1 << 7;
 pub const MIP_MEIP: u32 = 1 << 11;
 const MIE_WRITABLE: u32 = MIP_MSIP | MIP_MTIP | MIP_MEIP;
 
-/// `misa` for RV32IMC: MXL=1, extensions I, M, C.
-pub const MISA_RV32IMC: u32 = (1 << 30) | (1 << 8) | (1 << 12) | (1 << 2);
+/// `misa` for RV32IMAC: MXL=1, extensions A, C, I, M.
+pub const MISA_RV32IMAC: u32 = (1 << 30) | (1 << 8) | (1 << 12) | (1 << 2) | 1;
+
+/// `mhpmcounter3..31`, `hpmcounter3..31` (and high halves) and
+/// `mhpmevent3..31`: implemented as read-only zero / WARL zero.
+const fn is_hpm(csr: u16) -> bool {
+    let n = csr & 0x1F;
+    n >= 3
+        && matches!(
+            csr & !0x1F,
+            0xB00 | 0xB80 | 0xC00 | 0xC80 | 0x320
+        )
+}
 
 /// The CSR file. Counters are 64-bit and exposed as low/high halves.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,7 +113,7 @@ impl Csrs {
         use addr::*;
         Ok(match csr {
             MSTATUS => self.mstatus,
-            MISA => MISA_RV32IMC,
+            MISA => MISA_RV32IMAC,
             MIE => self.mie,
             MTVEC => self.mtvec,
             MSCRATCH => self.mscratch,
@@ -109,7 +125,11 @@ impl Csrs {
             MCYCLEH | CYCLEH => (self.mcycle >> 32) as u32,
             MINSTRET | INSTRET => self.minstret as u32,
             MINSTRETH | INSTRETH => (self.minstret >> 32) as u32,
-            MVENDORID | MARCHID | MIMPID | MHARTID => 0,
+            MVENDORID | MARCHID | MIMPID | MHARTID | MCONFIGPTR => 0,
+            // RV32 upper mstatus (MBE etc.): little-endian, all zero.
+            // mcountinhibit: counters always run (WARL zero).
+            MSTATUSH | MCOUNTINHIBIT => 0,
+            _ if is_hpm(csr) => 0,
             _ => return Err(CsrAccessError),
         })
     }
@@ -141,6 +161,8 @@ impl Csrs {
             MCYCLEH => self.mcycle = (self.mcycle & 0xFFFF_FFFF) | (u64::from(value) << 32),
             MINSTRET => self.minstret = (self.minstret & !0xFFFF_FFFF) | u64::from(value),
             MINSTRETH => self.minstret = (self.minstret & 0xFFFF_FFFF) | (u64::from(value) << 32),
+            MSTATUSH | MCOUNTINHIBIT => {}
+            _ if is_hpm(csr) => {}
             _ => return Err(CsrAccessError),
         }
         Ok(())

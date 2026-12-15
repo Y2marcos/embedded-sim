@@ -4,6 +4,7 @@ use crate::bus::{AccessWidth, BusFault, SystemBus};
 use crate::csr::{Csrs, MIP_MEIP, MIP_MSIP, MIP_MTIP, MSTATUS_MIE, MSTATUS_MPIE};
 use crate::dcache::{CachedOp, DecodeCache};
 use crate::decode::{self, AluOp, BranchCond, CsrOp, DecodedOp, LoadKind, Reg};
+use crate::csr::addr as csr_addr;
 use crate::trap::{interrupt, Exception};
 
 /// Cycle costs of the simple in-order timing model.
@@ -25,6 +26,8 @@ pub mod timing {
     pub const TRAP: u64 = 3;
     /// A bus stall (e.g. flash busy): the instruction is retried.
     pub const STALL: u64 = 1;
+    /// Atomic read-modify-write (`amo*.w`).
+    pub const AMO: u64 = 4;
 }
 
 /// What happened during one [`Cpu::step`].
@@ -70,6 +73,7 @@ pub struct CpuState {
     csrs: Csrs,
     reset_pc: u32,
     cycles: u64,
+    reservation: Option<u32>,
 }
 
 /// An RV32IMC machine-mode-only hart.
@@ -82,6 +86,10 @@ pub struct Cpu {
     reset_pc: u32,
     cycles: u64,
     dcache: DecodeCache,
+    /// `lr.w` reservation (word address), cleared by `sc.w` and traps.
+    reservation: Option<u32>,
+    /// Bus address of the 64-bit `mtime` register backing the `time` CSR.
+    time_source: Option<u32>,
 }
 
 impl Cpu {
@@ -95,6 +103,8 @@ impl Cpu {
             reset_pc,
             cycles: 0,
             dcache: DecodeCache::new(),
+            reservation: None,
+            time_source: None,
         }
     }
 
@@ -106,6 +116,7 @@ impl Cpu {
             csrs: self.csrs.clone(),
             reset_pc: self.reset_pc,
             cycles: self.cycles,
+            reservation: self.reservation,
         }
     }
 
@@ -116,6 +127,7 @@ impl Cpu {
         self.csrs = s.csrs.clone();
         self.reset_pc = s.reset_pc;
         self.cycles = s.cycles;
+        self.reservation = s.reservation;
         self.dcache.flush();
     }
 
@@ -160,6 +172,19 @@ impl Cpu {
         self.csrs.mcycle = self.csrs.mcycle.wrapping_add(n);
     }
 
+    /// Back the read-only `time`/`timeh` CSRs with the 64-bit memory-mapped
+    /// `mtime` register at `addr` (e.g. the CLINT's). Without a source,
+    /// reading `time` raises an illegal-instruction trap, which firmware may
+    /// emulate.
+    pub fn set_time_source(&mut self, addr: Option<u32>) {
+        self.time_source = addr;
+    }
+
+    /// The current `lr.w` reservation, if any.
+    pub fn reservation(&self) -> Option<u32> {
+        self.reservation
+    }
+
     /// The pc used on reset.
     pub fn reset_pc(&self) -> u32 {
         self.reset_pc
@@ -174,6 +199,7 @@ impl Cpu {
     /// Cold reset: clear registers and CSRs, jump to the reset vector. The
     /// virtual cycle count keeps running.
     pub fn reset(&mut self) {
+        self.reservation = None;
         self.regs = [0; 32];
         self.csrs = Csrs::default();
         self.pc = self.reset_pc;
@@ -298,6 +324,7 @@ impl Cpu {
     /// Take a trap: save state into `mepc`/`mcause`/`mtval`/`mstatus` and
     /// jump to `mtvec`. Interrupt causes (bit 31 set) honour vectored mode.
     pub fn enter_trap(&mut self, epc: u32, cause: u32, tval: u32) {
+        self.reservation = None;
         let c = &mut self.csrs;
         c.mepc = epc & !1;
         c.mcause = cause;
@@ -418,7 +445,14 @@ impl Cpu {
                 };
                 let operand = if imm { u32::from(src) } else { self.reg(src) };
                 let writes = cop == CsrOp::ReadWrite || src != 0;
-                let old = self.csrs.read(csr).map_err(|_| illegal())?;
+                let old = match csr {
+                    csr_addr::TIME | csr_addr::TIMEH => {
+                        let base = self.time_source.ok_or_else(illegal)?;
+                        let a = if csr == csr_addr::TIME { base } else { base.wrapping_add(4) };
+                        bus.read(a, AccessWidth::Word).map_err(|_| illegal())?
+                    }
+                    _ => self.csrs.read(csr).map_err(|_| illegal())?,
+                };
                 if writes {
                     let new = match cop {
                         CsrOp::ReadWrite => operand,
@@ -428,6 +462,51 @@ impl Cpu {
                     self.csrs.write(csr, new).map_err(|_| illegal())?;
                 }
                 self.set_reg(rd, old);
+            }
+            DecodedOp::LoadReserved { rd, rs1 } => {
+                let addr = self.reg(rs1);
+                if addr & 3 != 0 {
+                    return Err(Exception::LoadAddressMisaligned(addr).into());
+                }
+                let v = bus.read(addr, AccessWidth::Word).map_err(|e| match e {
+                    BusFault::FlashBusy => Fault::Stall,
+                    _ => Fault::Trap(Exception::LoadAccessFault(addr)),
+                })?;
+                self.reservation = Some(addr);
+                self.set_reg(rd, v);
+                cost = timing::MEMORY;
+            }
+            DecodedOp::StoreConditional { rd, rs1, rs2 } => {
+                let addr = self.reg(rs1);
+                if addr & 3 != 0 {
+                    return Err(Exception::StoreAddressMisaligned(addr).into());
+                }
+                let ok = self.reservation == Some(addr);
+                if ok {
+                    bus.write(addr, AccessWidth::Word, self.reg(rs2))
+                        .map_err(|e| amo_fault(e, addr))?;
+                }
+                self.reservation = None;
+                self.set_reg(rd, u32::from(!ok));
+                cost = timing::MEMORY;
+            }
+            DecodedOp::Amo { op, rd, rs1, rs2 } => {
+                let addr = self.reg(rs1);
+                if addr & 3 != 0 {
+                    return Err(Exception::StoreAddressMisaligned(addr).into());
+                }
+                // Check the store side first so a write-protected or busy
+                // target faults before the read has any effect.
+                if bus.is_stalled(addr) {
+                    return Err(Fault::Stall);
+                }
+                let old = bus
+                    .read(addr, AccessWidth::Word)
+                    .map_err(|e| amo_fault(e, addr))?;
+                bus.write(addr, AccessWidth::Word, op.apply(old, self.reg(rs2)))
+                    .map_err(|e| amo_fault(e, addr))?;
+                self.set_reg(rd, old);
+                cost = timing::AMO;
             }
             // Memory is sequentially consistent and the decode cache is kept
             // coherent by the bus write log, so both fences are no-ops.
@@ -450,6 +529,16 @@ impl Cpu {
         self.pc = new_pc;
         self.idle(cost);
         Ok(outcome)
+    }
+}
+
+/// Map a bus fault on the store side of an atomic to its exception
+/// (AMOs report store/AMO causes even for the read half).
+fn amo_fault(e: BusFault, addr: u32) -> Fault {
+    match e {
+        BusFault::FlashBusy => Fault::Stall,
+        BusFault::MisalignedAccess { .. } => Fault::Trap(Exception::StoreAddressMisaligned(addr)),
+        _ => Fault::Trap(Exception::StoreAccessFault(addr)),
     }
 }
 

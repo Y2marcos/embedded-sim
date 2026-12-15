@@ -118,6 +118,8 @@ impl Board {
         let mut cpu = Cpu::new(FLASH_BASE);
         cpu.cache_window(FLASH_BASE, FLASH_SIZE);
         cpu.cache_window(SRAM_BASE, SRAM_SIZE);
+        // `rdtime` reads the CLINT's mtime.
+        cpu.set_time_source(Some(CLINT_BASE + crate::clint::reg::MTIME_LO));
         Ok(Machine::new(cpu, bus))
     }
 }

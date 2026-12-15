@@ -10,4 +10,5 @@ clang $CFLAGS -O2 -o "$OUT/hello_c.elf" hello/crt0.S hello/hello_c.c
 for t in irq/irq_nested watchdog/watchdog dma/dma flash/ota flash/flash_exec; do
     clang $CFLAGS -O2 -o "$OUT/$(basename $t).elf" common/crt0.S $t.c
 done
+clang $CFLAGS -march=rv32imac -O2 -o "$OUT/atomics.elf" common/crt0.S atomics/atomics.c
 ls "$OUT"

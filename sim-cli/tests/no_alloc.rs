@@ -58,10 +58,13 @@ fn hot_loop_does_not_allocate() {
     assert_eq!(m.stats().external_irqs, 2);
     assert_eq!(after - before, 0, "allocations during interrupt-driven run");
 
-    // DMA bus mastering and the watchdog cold reset path.
+    // DMA bus mastering, the watchdog cold reset path, atomics/counters
+    // under timer interrupts, and FreeRTOS context switching.
     for elf in [
         &include_bytes!("fixtures/dma.elf")[..],
         &include_bytes!("fixtures/watchdog.elf")[..],
+        &include_bytes!("fixtures/atomics.elf")[..],
+        &include_bytes!("fixtures/freertos.elf")[..],
     ] {
         let mut m = Board::build(BoardConfig::default()).expect("board");
         load_elf(&mut m, elf).expect("load");
@@ -69,7 +72,7 @@ fn hot_loop_does_not_allocate() {
         let exit = m.run(5_000_000);
         let after = ALLOCS.load(Ordering::Relaxed);
         assert!(matches!(exit, RunExit::WfiHalt { .. }), "{exit:?}");
-        assert_eq!(after - before, 0, "allocations during DMA / watchdog run");
+        assert_eq!(after - before, 0, "allocations during DMA / watchdog / atomics / FreeRTOS run");
     }
 
     // Flash program/erase, stalls, brownout with partial corruption, bit flips.

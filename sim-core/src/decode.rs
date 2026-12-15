@@ -70,6 +70,54 @@ impl LoadKind {
     }
 }
 
+/// A-extension read-modify-write operation (`amo<op>.w`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(missing_docs)]
+pub enum AmoOp {
+    Swap,
+    Add,
+    Xor,
+    And,
+    Or,
+    Min,
+    Max,
+    Minu,
+    Maxu,
+}
+
+impl AmoOp {
+    /// New memory value from the old value `m` and the register operand `r`.
+    #[inline]
+    pub fn apply(self, m: u32, r: u32) -> u32 {
+        match self {
+            AmoOp::Swap => r,
+            AmoOp::Add => m.wrapping_add(r),
+            AmoOp::Xor => m ^ r,
+            AmoOp::And => m & r,
+            AmoOp::Or => m | r,
+            AmoOp::Min => (m as i32).min(r as i32) as u32,
+            AmoOp::Max => (m as i32).max(r as i32) as u32,
+            AmoOp::Minu => m.min(r),
+            AmoOp::Maxu => m.max(r),
+        }
+    }
+
+    /// Assembler mnemonic suffix.
+    pub const fn name(self) -> &'static str {
+        match self {
+            AmoOp::Swap => "swap",
+            AmoOp::Add => "add",
+            AmoOp::Xor => "xor",
+            AmoOp::And => "and",
+            AmoOp::Or => "or",
+            AmoOp::Min => "min",
+            AmoOp::Max => "max",
+            AmoOp::Minu => "minu",
+            AmoOp::Maxu => "maxu",
+        }
+    }
+}
+
 /// Zicsr operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(missing_docs)]
@@ -137,6 +185,24 @@ pub enum DecodedOp {
         src: u8,
         imm: bool,
         csr: u16,
+    },
+    /// `lr.w rd, (rs1)` (A extension; aq/rl are no-ops on one hart).
+    LoadReserved {
+        rd: Reg,
+        rs1: Reg,
+    },
+    /// `sc.w rd, rs2, (rs1)`.
+    StoreConditional {
+        rd: Reg,
+        rs1: Reg,
+        rs2: Reg,
+    },
+    /// `amo<op>.w rd, rs2, (rs1)`.
+    Amo {
+        op: AmoOp,
+        rd: Reg,
+        rs1: Reg,
+        rs2: Reg,
     },
     Fence,
     FenceI,
@@ -297,6 +363,23 @@ pub fn decode32(inst: u32) -> DecodedOp {
                 _ => return illegal,
             };
             DecodedOp::Alu { op, rd, rs1, rs2 }
+        }
+        0x2F if f3 == 2 => {
+            let op = match bits(inst, 31, 27) {
+                0b00010 if rs2 == 0 => return DecodedOp::LoadReserved { rd, rs1 },
+                0b00011 => return DecodedOp::StoreConditional { rd, rs1, rs2 },
+                0b00001 => AmoOp::Swap,
+                0b00000 => AmoOp::Add,
+                0b00100 => AmoOp::Xor,
+                0b01100 => AmoOp::And,
+                0b01000 => AmoOp::Or,
+                0b10000 => AmoOp::Min,
+                0b10100 => AmoOp::Max,
+                0b11000 => AmoOp::Minu,
+                0b11100 => AmoOp::Maxu,
+                _ => return illegal,
+            };
+            DecodedOp::Amo { op, rd, rs1, rs2 }
         }
         0x0F => match f3 {
             0 => DecodedOp::Fence,
@@ -673,6 +756,13 @@ impl fmt::Display for DecodedOp {
                 } else {
                     write!(f, "{m} {}, {csr:#x}, {}", r(rd), r(src))
                 }
+            }
+            DecodedOp::LoadReserved { rd, rs1 } => write!(f, "lr.w {}, ({})", r(rd), r(rs1)),
+            DecodedOp::StoreConditional { rd, rs1, rs2 } => {
+                write!(f, "sc.w {}, {}, ({})", r(rd), r(rs2), r(rs1))
+            }
+            DecodedOp::Amo { op, rd, rs1, rs2 } => {
+                write!(f, "amo{}.w {}, {}, ({})", op.name(), r(rd), r(rs2), r(rs1))
             }
             DecodedOp::Fence => f.write_str("fence"),
             DecodedOp::FenceI => f.write_str("fence.i"),
