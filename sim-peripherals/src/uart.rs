@@ -228,7 +228,8 @@ impl Uart {
         }
     }
 
-    fn frame_cycles(&self) -> u64 {
+    /// Virtual cycles per frame (10 bits) at the current `BAUDDIV`.
+    pub fn frame_cycles(&self) -> u64 {
         (u64::from(self.bauddiv & 0xFFFF) * BITS_PER_FRAME).max(1)
     }
 

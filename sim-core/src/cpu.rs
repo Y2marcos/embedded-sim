@@ -1,10 +1,10 @@
 //! The RV32IMC hart: register file, fetch/decode/execute and trap entry.
 
 use crate::bus::{AccessWidth, BusFault, SystemBus};
+use crate::csr::addr as csr_addr;
 use crate::csr::{Csrs, MIP_MEIP, MIP_MSIP, MIP_MTIP, MSTATUS_MIE, MSTATUS_MPIE};
 use crate::dcache::{CachedOp, DecodeCache};
 use crate::decode::{self, AluOp, BranchCond, CsrOp, DecodedOp, LoadKind, Reg};
-use crate::csr::addr as csr_addr;
 use crate::trap::{interrupt, Exception};
 
 /// Cycle costs of the simple in-order timing model.
@@ -448,7 +448,11 @@ impl Cpu {
                 let old = match csr {
                     csr_addr::TIME | csr_addr::TIMEH => {
                         let base = self.time_source.ok_or_else(illegal)?;
-                        let a = if csr == csr_addr::TIME { base } else { base.wrapping_add(4) };
+                        let a = if csr == csr_addr::TIME {
+                            base
+                        } else {
+                            base.wrapping_add(4)
+                        };
                         bus.read(a, AccessWidth::Word).map_err(|_| illegal())?
                     }
                     _ => self.csrs.read(csr).map_err(|_| illegal())?,

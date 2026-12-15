@@ -600,6 +600,12 @@ impl SystemBus {
         self.find(addr).is_some_and(|i| self.busy & (1 << i) != 0)
     }
 
+    /// Whether a device was touched from outside the run loop (e.g. through
+    /// [`SystemBus::device_mut`]) and has not been serviced since.
+    pub fn has_pending_work(&self) -> bool {
+        self.dirty != 0
+    }
+
     /// Earliest cycle at which some device has scheduled work.
     pub fn next_event(&mut self) -> Option<u64> {
         self.clock.next_deadline()

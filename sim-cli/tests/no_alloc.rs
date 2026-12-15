@@ -72,7 +72,11 @@ fn hot_loop_does_not_allocate() {
         let exit = m.run(5_000_000);
         let after = ALLOCS.load(Ordering::Relaxed);
         assert!(matches!(exit, RunExit::WfiHalt { .. }), "{exit:?}");
-        assert_eq!(after - before, 0, "allocations during DMA / watchdog / atomics / FreeRTOS run");
+        assert_eq!(
+            after - before,
+            0,
+            "allocations during DMA / watchdog / atomics / FreeRTOS run"
+        );
     }
 
     // Flash program/erase, stalls, brownout with partial corruption, bit flips.

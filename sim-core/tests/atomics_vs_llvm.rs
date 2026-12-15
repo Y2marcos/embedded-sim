@@ -26,7 +26,10 @@ const CASES: &[(u32, &str)] = &[
 fn atomics_decode_like_llvm() {
     for &(raw, text) in CASES {
         let op = decode32(raw);
-        assert!(!matches!(op, DecodedOp::Illegal { .. }), "{raw:#010x} {text}");
+        assert!(
+            !matches!(op, DecodedOp::Illegal { .. }),
+            "{raw:#010x} {text}"
+        );
         assert_eq!(op.to_string(), text, "{raw:#010x}");
     }
 }

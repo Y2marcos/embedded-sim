@@ -84,7 +84,8 @@ fn amo_traps_are_precise() {
 
     // amoadd on SRAM: old value to rd, sum in memory.
     let mut m = board();
-    m.load(SRAM_BASE + 0x400, &40u32.to_le_bytes()).expect("load");
+    m.load(SRAM_BASE + 0x400, &40u32.to_le_bytes())
+        .expect("load");
     let out = exec(&mut m, &[amoadd], &[(A1, 2), (A2, SRAM_BASE + 0x400)]);
     assert_eq!(out[0], StepOutcome::Retired);
     assert_eq!(m.cpu.reg(A0), 40);
@@ -153,7 +154,10 @@ fn counter_csrs() {
     // Counters are read-only from their user-level aliases.
     let mut m = board();
     let out = exec(&mut m, &[0xc000_9073], &[(A1, 1)]); // csrw cycle, ra
-    assert!(matches!(out[0], StepOutcome::Trapped(Exception::IllegalInstruction(_))));
+    assert!(matches!(
+        out[0],
+        StepOutcome::Trapped(Exception::IllegalInstruction(_))
+    ));
 }
 
 #[test]
@@ -170,12 +174,12 @@ fn stock_freertos_runs_and_is_deterministic() {
     let (out, _, ticks) = &runs[0];
     assert!(out.starts_with("starting FreeRTOS scheduler\n"), "{out}");
     // Producers send 101..=110 and 201..=210 through a queue.
+    assert!(out.contains("freertos: ok sum=3110 ticks="), "{out}");
+    assert_eq!(out.matches("got ").count(), 20);
     assert!(
-        out.contains("freertos: ok sum=3110 ticks="),
+        out.contains(" timer=5\n") || out.contains(" timer=4\n"),
         "{out}"
     );
-    assert_eq!(out.matches("got ").count(), 20);
-    assert!(out.contains(" timer=5\n") || out.contains(" timer=4\n"), "{out}");
     assert!(*ticks >= 20, "preemptive tick interrupts: {ticks}");
     assert_eq!(runs[0], runs[1], "bit-identical second run");
 }

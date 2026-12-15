@@ -54,11 +54,7 @@ pub const MISA_RV32IMAC: u32 = (1 << 30) | (1 << 8) | (1 << 12) | (1 << 2) | 1;
 /// `mhpmevent3..31`: implemented as read-only zero / WARL zero.
 const fn is_hpm(csr: u16) -> bool {
     let n = csr & 0x1F;
-    n >= 3
-        && matches!(
-            csr & !0x1F,
-            0xB00 | 0xB80 | 0xC00 | 0xC80 | 0x320
-        )
+    n >= 3 && matches!(csr & !0x1F, 0xB00 | 0xB80 | 0xC00 | 0xC80 | 0x320)
 }
 
 /// The CSR file. Counters are 64-bit and exposed as low/high halves.

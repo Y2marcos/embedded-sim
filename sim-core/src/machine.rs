@@ -191,6 +191,11 @@ impl Machine {
     /// `limit`.
     pub fn step_until(&mut self, limit: u64) -> StepOutcome {
         self.steps += 1;
+        if self.sleeping && self.bus.has_pending_work() {
+            // A host-side change (e.g. scheduled UART input) may have
+            // created an event or raised an interrupt line.
+            self.settle(self.cpu.cycles());
+        }
         if self.sleeping {
             if self.cpu.csrs.mip & self.cpu.csrs.mie != 0 {
                 // Wake up. With mstatus.MIE set the interrupt is taken below;
