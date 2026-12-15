@@ -96,6 +96,27 @@ pub trait BusDevice {
     /// Restore power-on state. Default: no-op.
     fn reset(&mut self) {}
 
+    /// Called on every cold reset with its cause. Default: [`BusDevice::reset`].
+    /// Devices that latch reset causes (or must survive some resets) override it.
+    fn on_reset(&mut self, cause: ResetCause) {
+        let _ = cause;
+        self.reset();
+    }
+
+    /// Power is about to be cut at cycle `now` (brownout). Called before
+    /// [`BusDevice::on_reset`]; devices with non-volatile state use it to
+    /// model interrupted operations. Default: no-op.
+    fn brownout(&mut self, now: u64) {
+        let _ = now;
+    }
+
+    /// Byte range (device offsets, inclusive) whose contents changed without
+    /// a bus write since the last call, e.g. a flash program or erase
+    /// completing. The bus forwards it to the decode-cache coherence log.
+    fn take_modified_range(&mut self) -> Option<(u32, u32)> {
+        None
+    }
+
     /// Downcasting hook so boards and tests can reach a concrete device.
     fn as_any_mut(&mut self) -> Option<&mut dyn Any> {
         None
@@ -147,8 +168,38 @@ pub trait BusMaster {
 /// Requests a device can make to the board.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SystemRequest {
-    /// Cold reset: CPU registers and volatile memory are cleared, flash is kept.
-    ColdReset,
+    /// Cold reset: CPU registers and volatile memory are cleared, flash is
+    /// kept. For [`ResetCause::Brownout`] devices first see
+    /// [`BusDevice::brownout`].
+    Reset(ResetCause),
+}
+
+/// Why the board was reset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ResetCause {
+    /// Power-on reset.
+    PowerOn,
+    /// Independent watchdog underflow.
+    Watchdog,
+    /// Supply brownout (power cut), including injected faults.
+    Brownout,
+    /// Software-requested reset.
+    Software,
+    /// External reset pin, host or debugger.
+    External,
+}
+
+impl ResetCause {
+    /// Precedence when several causes arrive in the same cycle (higher wins).
+    pub const fn rank(self) -> u8 {
+        match self {
+            ResetCause::PowerOn => 4,
+            ResetCause::Brownout => 3,
+            ResetCause::Watchdog => 2,
+            ResetCause::Software => 1,
+            ResetCause::External => 0,
+        }
+    }
 }
 
 /// Errors raised while building the memory map.
@@ -202,7 +253,7 @@ pub struct Advance {
     /// Device IRQ lines (bit `n` = IRQ id `n`).
     pub lines: u64,
     /// A device asked for a cold reset.
-    pub cold_reset: bool,
+    pub reset: Option<ResetCause>,
 }
 
 /// MMIO address router and device scheduler.
@@ -428,7 +479,7 @@ impl SystemBus {
     /// let the interrupt controllers produce `mip`.
     pub fn advance(&mut self, now: u64) -> Advance {
         self.clock.set_cycles(now);
-        let mut cold_reset = false;
+        let mut reset: Option<ResetCause> = None;
         // A bus master may touch other devices, which makes them dirty
         // again; a few passes always settle because masters only act when
         // their own deadline is due.
@@ -443,7 +494,11 @@ impl SystemBus {
             while work != 0 {
                 let i = work.trailing_zeros() as usize;
                 work &= work - 1;
-                cold_reset |= self.tick_device(i, now);
+                if let Some(c) = self.tick_device(i, now) {
+                    if reset.map_or(true, |r| c.rank() > r.rank()) {
+                        reset = Some(c);
+                    }
+                }
             }
         }
         self.lines = self
@@ -469,11 +524,11 @@ impl SystemBus {
         Advance {
             mip,
             lines: self.lines,
-            cold_reset,
+            reset,
         }
     }
 
-    fn tick_device(&mut self, i: usize, now: u64) -> bool {
+    fn tick_device(&mut self, i: usize, now: u64) -> Option<ResetCause> {
         if self.masters & (1 << i) != 0 {
             if let Some(mut dev) = self.regions[i].device.take() {
                 if let Some(m) = dev.as_bus_master() {
@@ -482,14 +537,17 @@ impl SystemBus {
                 self.regions[i].device = Some(dev);
             }
         }
-        let Some(dev) = self.regions[i].device.as_mut() else {
-            return false;
-        };
+        let dev = self.regions[i].device.as_mut()?;
         let irq = dev.tick(now);
-        let reset = dev.take_system_request() == Some(SystemRequest::ColdReset);
+        let reset = dev.take_system_request().map(|SystemRequest::Reset(c)| c);
         let next = dev.next_event();
+        let modified = dev.take_modified_range();
         self.regions[i].irq = irq;
         self.clock.schedule(i, next);
+        if let Some((lo, hi)) = modified {
+            let base = self.regions[i].base;
+            self.note_written(base.wrapping_add(lo), base.wrapping_add(hi));
+        }
         reset
     }
 
@@ -550,16 +608,32 @@ impl SystemBus {
         }
     }
 
+    /// Cut power at the current cycle: every device sees
+    /// [`BusDevice::brownout`]. Follow with [`SystemBus::reset`].
+    pub fn brownout(&mut self) {
+        let now = self.clock.cycles();
+        for i in 0..self.regions.len() {
+            let r = &mut self.regions[i];
+            let Some(d) = r.device.as_mut() else { continue };
+            d.brownout(now);
+            if let Some((lo, hi)) = d.take_modified_range() {
+                let base = r.base;
+                self.note_written(base.wrapping_add(lo), base.wrapping_add(hi));
+            }
+        }
+    }
+
     /// Reset every device (cold reset). Virtual time keeps running.
-    pub fn reset(&mut self) {
+    pub fn reset(&mut self, cause: ResetCause) {
         for r in &mut self.regions {
             if let Some(d) = r.device.as_mut() {
-                d.reset();
+                d.on_reset(cause);
             }
             r.irq = None;
         }
         self.lines = 0;
-        self.written = None;
+        // Volatile memory was cleared behind the decode cache's back.
+        self.written = Some((0, u32::MAX));
         self.reindex();
     }
 

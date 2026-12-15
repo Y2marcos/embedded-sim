@@ -15,7 +15,7 @@
 //! hart asleep in `wfi` is fast-forwarded straight to it.
 
 use crate::regs;
-use sim_core::{AccessWidth, BusDevice, BusFault, ClockHandle, SystemRequest};
+use sim_core::{AccessWidth, BusDevice, BusFault, ClockHandle, ResetCause, SystemRequest};
 use std::any::Any;
 
 /// Register offsets.
@@ -155,7 +155,7 @@ impl BusDevice for Iwdg {
             self.running = false;
             self.sr |= SR_WDGRSTF;
             self.fired += 1;
-            self.request = Some(SystemRequest::ColdReset);
+            self.request = Some(SystemRequest::Reset(ResetCause::Watchdog));
         }
         None
     }
@@ -215,7 +215,10 @@ mod tests {
         w.tick(1879);
         assert_eq!(w.take_system_request(), None);
         w.tick(1880);
-        assert_eq!(w.take_system_request(), Some(SystemRequest::ColdReset));
+        assert_eq!(
+            w.take_system_request(),
+            Some(SystemRequest::Reset(ResetCause::Watchdog))
+        );
         assert_eq!(w.read(reg::SR, Word), Ok(SR_WDGRSTF));
         w.reset();
         assert!(!w.is_running());

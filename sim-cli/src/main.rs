@@ -3,6 +3,8 @@
 use clap::{Parser, Subcommand};
 use sim_cli::{load_elf, run};
 use sim_core::RunExit;
+use sim_peripherals::board::map::FAULT_BASE;
+use sim_peripherals::faults::FaultScript;
 use sim_peripherals::uart::StdoutBackend;
 use sim_peripherals::{Board, BoardConfig};
 use std::io::Write;
@@ -42,7 +44,7 @@ struct RunArgs {
     /// GDB server port.
     #[arg(long, default_value_t = 3333, requires = "gdb")]
     gdb_port: u16,
-    /// TOML fault-injection script (Phase 3).
+    /// TOML fault-injection script (brownouts, bit flips).
     #[arg(long, value_name = "FILE.toml")]
     fault_script: Option<PathBuf>,
 }
@@ -70,13 +72,6 @@ fn run_cmd(args: RunArgs) -> Result<ExitCode, Box<dyn std::error::Error>> {
         )
         .into());
     }
-    if let Some(p) = &args.fault_script {
-        return Err(format!(
-            "--fault-script {} is not implemented yet; fault injection arrives in Phase 3",
-            p.display()
-        )
-        .into());
-    }
 
     let image =
         std::fs::read(&args.elf).map_err(|e| format!("cannot read {}: {e}", args.elf.display()))?;
@@ -90,6 +85,17 @@ fn run_cmd(args: RunArgs) -> Result<ExitCode, Box<dyn std::error::Error>> {
         args.elf.display(),
         loaded.entry
     );
+    if let Some(path) = &args.fault_script {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let script = FaultScript::from_toml(&text)?;
+        script.install(&mut machine, FAULT_BASE)?;
+        eprintln!(
+            "[embsim] fault script {}: {} fault(s) armed",
+            path.display(),
+            script.faults.len()
+        );
+    }
 
     // Host wall-clock time is only used here, for the MIPS report; it never
     // influences simulation.
@@ -122,9 +128,16 @@ fn run_cmd(args: RunArgs) -> Result<ExitCode, Box<dyn std::error::Error>> {
         RunExit::CycleLimit => ("cycle limit reached".to_string(), 2),
         RunExit::Lockup { pc, cause } => (format!("LOCKUP at {pc:#010x}: {cause}"), 3),
     };
+    let stats = machine.stats();
     eprintln!(
         "[embsim] {what}; {} cycles, {} instructions, {mips:.1} MIPS (host)",
         report.cycles, report.instret
     );
+    if stats.cold_resets > 0 {
+        eprintln!(
+            "[embsim] resets: {} ({} brownout, {} watchdog)",
+            stats.cold_resets, stats.brownouts, stats.watchdog_resets
+        );
+    }
     Ok(ExitCode::from(code))
 }

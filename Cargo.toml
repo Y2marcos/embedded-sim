@@ -15,6 +15,8 @@ sim-debug = { path = "sim-debug" }
 thiserror = { version = "2", default-features = false }
 object = { version = "0.41", default-features = false, features = ["read_core", "elf", "std"] }
 clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

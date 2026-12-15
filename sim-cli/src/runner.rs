@@ -10,7 +10,7 @@ pub struct RunReport {
     pub exit: RunExit,
     /// Virtual cycles elapsed.
     pub cycles: u64,
-    /// Instructions retired.
+    /// Instructions retired since the machine was built (across resets).
     pub instret: u64,
 }
 
@@ -59,6 +59,6 @@ pub fn run(
     Ok(RunReport {
         exit,
         cycles: machine.cpu.cycles(),
-        instret: machine.cpu.csrs.minstret,
+        instret: machine.stats().retired,
     })
 }

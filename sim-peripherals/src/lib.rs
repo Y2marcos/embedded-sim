@@ -6,7 +6,9 @@
 //! * [`plic::Plic`]: external interrupt priority arbitration.
 //! * [`dma::Dma`]: 4-channel bus-master DMA.
 //! * [`iwdg::Iwdg`]: independent watchdog (cold reset).
-//! * [`flash::Flash`]: read-only flash array (NOR controller in Phase 3).
+//! * [`flash::Flash`]: NOR flash array with program/erase controller.
+//! * [`sysctl::SysCtl`]: reset cause and software reset.
+//! * [`faults`]: TOML fault scripts and the fault injector.
 //! * [`board`]: the reference memory map.
 //!
 //! No code in this crate reads host time; all timing is derived from the
@@ -16,12 +18,14 @@
 pub mod board;
 pub mod clint;
 pub mod dma;
+pub mod faults;
 pub mod flash;
 pub mod iwdg;
 mod mem;
 pub mod plic;
 mod regs;
 pub mod sram;
+pub mod sysctl;
 pub mod uart;
 
 pub use board::{Board, BoardConfig};
@@ -31,4 +35,5 @@ pub use flash::Flash;
 pub use iwdg::Iwdg;
 pub use plic::Plic;
 pub use sram::Sram;
+pub use sysctl::SysCtl;
 pub use uart::{Uart, UartBackend};

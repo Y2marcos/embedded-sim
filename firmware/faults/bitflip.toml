@@ -1,0 +1,11 @@
+# Flip one payload bit of slot A after it was committed, then cut power
+# before slot B is written: the next boot must reject A by CRC.
+[[fault]]
+kind = "bitflip"
+at_cycle = 300000
+address = 0x08070010
+bit = 3
+
+[[fault]]
+kind = "brownout"
+at_cycle = 300001

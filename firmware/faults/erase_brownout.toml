@@ -1,0 +1,8 @@
+# Cut power half-way through the 3rd sector erase: ota.elf is erasing slot A
+# (which holds the committed seq=1 record) to write seq=3.
+seed = 1
+[[fault]]
+kind = "brownout"
+on = "flash_erase"
+occurrence = 3
+progress = 0.5

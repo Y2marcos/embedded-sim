@@ -2,20 +2,24 @@
 //!
 //! | Region | Base          | Size    | Device |
 //! |--------|---------------|---------|--------|
-//! | Flash  | `0x0800_0000` | 512 KiB | [`Flash`] (NOR controller in Phase 3) |
+//! | Flash  | `0x0800_0000` | 512 KiB | [`Flash`] array, 4 KiB sectors |
+//! | FLASHC | `0x0808_0000` | 4 KiB   | [`Flash`] controller registers, PLIC source 3 |
 //! | SRAM   | `0x2000_0000` | 128 KiB | [`Sram`] |
 //! | CLINT  | `0x0200_0000` | 64 KiB  | [`Clint`] (`mtime` = cycles / `mtime_divisor`) |
 //! | PLIC   | `0x0C00_0000` | 64 MiB  | [`Plic`] |
 //! | UART0  | `0x4000_0000` | 4 KiB   | [`Uart`], PLIC source 1 |
 //! | DMA    | `0x4000_1000` | 4 KiB   | [`Dma`], PLIC source 2 |
 //! | IWDG   | `0x4000_2000` | 4 KiB   | [`Iwdg`] (cold reset) |
+//! | SYSCTL | `0x4000_4000` | 4 KiB   | [`SysCtl`] (reset cause, software reset) |
+//! | FAULT  | `0x4000_F000` | 4 KiB   | [`crate::faults::FaultInjector`], only when a fault script is installed |
 
 use crate::clint::Clint;
 use crate::dma::Dma;
-use crate::flash::Flash;
+use crate::flash::{Flash, FlashTiming, CTRL_BLOCK_SIZE, SECTOR_SIZE};
 use crate::iwdg::Iwdg;
 use crate::plic::Plic;
 use crate::sram::Sram;
+use crate::sysctl::SysCtl;
 use crate::uart::{Uart, UartBackend};
 use sim_core::bus::MapError;
 use sim_core::{Cpu, Machine, SystemBus};
@@ -25,6 +29,12 @@ pub mod map {
     #![allow(missing_docs)]
     pub const FLASH_BASE: u32 = 0x0800_0000;
     pub const FLASH_SIZE: u32 = 512 * 1024;
+    pub const FLASH_SECTOR_SIZE: u32 = 4096;
+    pub const FLASH_CTRL_BASE: u32 = FLASH_BASE + FLASH_SIZE;
+    pub const FLASH_IRQ: u32 = 3;
+    pub const SYSCTL_BASE: u32 = 0x4000_4000;
+    pub const SYSCTL_SIZE: u32 = 0x1000;
+    pub const FAULT_BASE: u32 = 0x4000_F000;
     pub const SRAM_BASE: u32 = 0x2000_0000;
     pub const SRAM_SIZE: u32 = 128 * 1024;
     pub const UART0_BASE: u32 = 0x4000_0000;
@@ -49,6 +59,8 @@ pub struct BoardConfig {
     pub capture_uart: bool,
     /// CPU cycles per `mtime` tick (default 1).
     pub mtime_divisor: u64,
+    /// Flash program/erase latencies.
+    pub flash_timing: FlashTiming,
 }
 
 impl Default for BoardConfig {
@@ -57,6 +69,7 @@ impl Default for BoardConfig {
             uart_backend: None,
             capture_uart: false,
             mtime_divisor: 1,
+            flash_timing: FlashTiming::default(),
         }
     }
 }
@@ -70,7 +83,15 @@ impl Board {
     pub fn build(config: BoardConfig) -> Result<Machine, MapError> {
         use map::*;
         let mut bus = SystemBus::new();
-        bus.map(FLASH_BASE, FLASH_SIZE, Box::new(Flash::new(FLASH_SIZE)))?;
+        let clock = bus.clock_handle();
+        let flash = Flash::new(
+            FLASH_SIZE,
+            SECTOR_SIZE,
+            clock.clone(),
+            config.flash_timing,
+            FLASH_IRQ,
+        );
+        bus.map(FLASH_BASE, FLASH_SIZE + CTRL_BLOCK_SIZE, Box::new(flash))?;
         bus.map(SRAM_BASE, SRAM_SIZE, Box::new(Sram::new(SRAM_SIZE)))?;
         let mut uart = Uart::new(UART0_IRQ);
         if let Some(b) = config.uart_backend {
@@ -80,7 +101,6 @@ impl Board {
             uart = uart.with_capture();
         }
         bus.map(UART0_BASE, UART0_SIZE, Box::new(uart))?;
-        let clock = bus.clock_handle();
         bus.map(
             CLINT_BASE,
             CLINT_SIZE,
@@ -93,6 +113,7 @@ impl Board {
             Box::new(Dma::new(clock.clone(), DMA_IRQ)),
         )?;
         bus.map(IWDG_BASE, IWDG_SIZE, Box::new(Iwdg::new(clock)))?;
+        bus.map(SYSCTL_BASE, SYSCTL_SIZE, Box::new(SysCtl::new()))?;
 
         let mut cpu = Cpu::new(FLASH_BASE);
         cpu.cache_window(FLASH_BASE, FLASH_SIZE);

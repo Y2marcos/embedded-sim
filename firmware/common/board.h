@@ -60,6 +60,45 @@
 #define IWDG_SR  REG(0x4000200Cu)
 #define IWDG_CNT REG(0x40002010u)
 
+/* Flash controller */
+#define FLASH_KEYR REG(0x08080000u)
+#define FLASH_SR   REG(0x08080004u)
+#define FLASH_CR   REG(0x08080008u)
+#define FLASH_AR   REG(0x0808000Cu)
+#define FLASH_BSY  1u
+#define FLASH_EOP  2u
+#define FLASH_PG   (1u << 0)
+#define FLASH_SER  (1u << 1)
+#define FLASH_STRT (1u << 6)
+#define FLASH_LOCK (1u << 7)
+
+static inline void flash_unlock(void) { FLASH_KEYR = 0x45670123u; FLASH_KEYR = 0xCDEF89ABu; }
+static inline void flash_lock(void) { FLASH_CR = FLASH_LOCK; }
+/* Code executing from flash stalls while the array is busy, so this loop
+ * normally runs once; it is still required when running from SRAM. */
+static inline void flash_wait(void) { while (FLASH_SR & FLASH_BSY) {} FLASH_SR = FLASH_EOP; }
+static inline void flash_erase_sector(uint32_t addr) {
+    FLASH_CR = FLASH_SER;
+    FLASH_AR = addr;
+    FLASH_CR = FLASH_SER | FLASH_STRT;
+    flash_wait();
+}
+static inline void flash_program_word(uint32_t addr, uint32_t value) {
+    FLASH_CR = FLASH_PG;
+    REG(addr) = value;
+    flash_wait();
+}
+
+/* System control */
+#define SYSCTL_RSTCAUSE REG(0x40004000u)
+#define SYSCTL_SWRST    REG(0x40004004u)
+#define RST_POR 1u
+#define RST_WDG 2u
+#define RST_BOR 4u
+#define RST_SW  8u
+#define RST_EXT 16u
+__attribute__((noreturn)) static inline void software_reset(void) { SYSCTL_SWRST = 0x5FA00001u; for (;;) {} }
+
 /* CSRs */
 #define MSTATUS_MIE (1u << 3)
 #define MIE_MSIE (1u << 3)

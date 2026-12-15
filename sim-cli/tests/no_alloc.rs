@@ -71,4 +71,23 @@ fn hot_loop_does_not_allocate() {
         assert!(matches!(exit, RunExit::WfiHalt { .. }), "{exit:?}");
         assert_eq!(after - before, 0, "allocations during DMA / watchdog run");
     }
+
+    // Flash program/erase, stalls, brownout with partial corruption, bit flips.
+    for script in [
+        include_str!("../../firmware/faults/erase_brownout.toml"),
+        include_str!("../../firmware/faults/bitflip.toml"),
+    ] {
+        let mut m = Board::build(BoardConfig::default()).expect("board");
+        load_elf(&mut m, include_bytes!("fixtures/ota.elf")).expect("load");
+        sim_peripherals::faults::FaultScript::from_toml(script)
+            .expect("script")
+            .install(&mut m, sim_peripherals::board::map::FAULT_BASE)
+            .expect("install");
+        let before = ALLOCS.load(Ordering::Relaxed);
+        let exit = m.run(20_000_000);
+        let after = ALLOCS.load(Ordering::Relaxed);
+        assert!(matches!(exit, RunExit::WfiHalt { .. }), "{exit:?}");
+        assert_eq!(m.stats().brownouts, 1);
+        assert_eq!(after - before, 0, "allocations during flash/fault run");
+    }
 }

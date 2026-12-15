@@ -1,7 +1,7 @@
 //! A CPU wired to a system bus: the step/run loop, interrupt delivery,
 //! `wfi` fast-forwarding and cold reset.
 
-use crate::bus::{BusFault, SystemBus};
+use crate::bus::{BusFault, ResetCause, SystemBus};
 use crate::cpu::{Cpu, StepOutcome};
 use crate::trap::{interrupt, Exception};
 
@@ -47,6 +47,10 @@ pub struct MachineStats {
     pub fast_forwards: u64,
     /// Cold resets (watchdog, brownout, explicit).
     pub cold_resets: u64,
+    /// Of which brownouts.
+    pub brownouts: u64,
+    /// Of which watchdog resets.
+    pub watchdog_resets: u64,
 }
 
 /// CPU + bus.
@@ -93,11 +97,30 @@ impl Machine {
         self.stats
     }
 
+    /// External cold reset (reset pin / host): see [`Machine::reset_with`].
+    pub fn reset(&mut self) {
+        self.reset_with(ResetCause::External);
+    }
+
+    /// Cut power now (brownout): any in-flight flash operation is aborted
+    /// with partial results, then the board cold-resets.
+    pub fn brownout(&mut self) {
+        self.reset_with(ResetCause::Brownout);
+    }
+
     /// Cold reset of CPU and devices: registers, CSRs and volatile memory
     /// are cleared, non-volatile memory is kept. Virtual time keeps running.
-    pub fn reset(&mut self) {
+    pub fn reset_with(&mut self, cause: ResetCause) {
+        self.bus.sync_clock(self.cpu.cycles());
+        if cause == ResetCause::Brownout {
+            self.bus.brownout();
+            self.stats.brownouts += 1;
+        }
+        if cause == ResetCause::Watchdog {
+            self.stats.watchdog_resets += 1;
+        }
         self.cpu.reset();
-        self.bus.reset();
+        self.bus.reset(cause);
         self.sleeping = false;
         self.stats.cold_resets += 1;
         let a = self.bus.advance(self.cpu.cycles());
@@ -107,8 +130,8 @@ impl Machine {
     fn settle(&mut self, now: u64) {
         let a = self.bus.advance(now);
         self.cpu.csrs.mip = a.mip;
-        if a.cold_reset {
-            self.reset();
+        if let Some(cause) = a.reset {
+            self.reset_with(cause);
         }
     }
 
@@ -159,6 +182,18 @@ impl Machine {
         }
         let now = self.cpu.cycles();
         self.settle(now);
+        if outcome == StepOutcome::Stalled {
+            // The bus is busy until some device event (e.g. a flash
+            // operation finishing): skip the stalled cycles in one jump.
+            if let Some(event) = self.bus.next_event() {
+                let target = event.min(limit);
+                if target > now {
+                    self.cpu.idle(target - now);
+                    self.stats.stalls += target - now;
+                    self.settle(target);
+                }
+            }
+        }
         outcome
     }
 

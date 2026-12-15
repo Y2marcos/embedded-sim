@@ -1,0 +1,7 @@
+# Cut power while the commit (magic) word of the 2nd record is being
+# programmed: 259 program operations per record, so this is #518.
+[[fault]]
+kind = "brownout"
+on = "flash_program"
+occurrence = 518
+progress = 0.6
