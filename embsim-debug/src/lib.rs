@@ -8,6 +8,7 @@
 //!   (`rewind <cycles>`, `fault brownout`, `stats`), on top of the
 //!   copy-on-write snapshot ring.
 //! * [`server`]: TCP transport with Ctrl-C handling.
+//! * [`web`]: browser front end (registers, memory, rewindable timeline).
 //!
 //! Breakpoints are checked by pc before each instruction rather than by
 //! patching `ebreak` into memory, so they work in flash and never disturb
@@ -17,6 +18,7 @@
 pub mod debugger;
 pub mod rsp;
 pub mod server;
+pub mod web;
 
 pub use debugger::{Debugger, Intervention, Response, Stop, WatchKind};
 

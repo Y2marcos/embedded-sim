@@ -1,14 +1,14 @@
 //! `embsim`: run bare-metal RV32IMC ELF firmware on the reference board.
 
 use clap::{Parser, Subcommand};
-use embsim_cli::{link, load_elf, run};
+use embsim_cli::{inputs, link, load_elf, profile, run, web};
 use embsim_core::{Machine, RunExit, SnapshotRing};
 use embsim_debug::Debugger;
 use embsim_peripherals::board::map::FAULT_BASE;
 use embsim_peripherals::faults::FaultScript;
 use embsim_peripherals::uart::StdoutBackend;
 use embsim_peripherals::UartBackend;
-use embsim_peripherals::{Board, BoardConfig};
+use embsim_peripherals::{Board, BoardConfig, InputPlayer, InputTrace, Stimulus};
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -26,12 +26,57 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)] // parsed once
 enum Command {
     /// Load an ELF image and run it.
     Run(RunArgs),
     /// Run several boards in lockstep on one virtual clock, with UART0s
     /// linked in pairs. Fully deterministic.
     Mesh(MeshArgs),
+    /// Coverage-guided fuzzing: random sensor/GPIO/UART inputs and injected
+    /// brownouts, each run restarted from a snapshot. Crashes are saved as
+    /// input traces + fault scripts that `embsim run` replays.
+    Fuzz(FuzzArgs),
+}
+
+#[derive(clap::Args)]
+struct FuzzArgs {
+    /// Firmware ELF (reference board).
+    elf: PathBuf,
+    /// Number of runs.
+    #[arg(long, default_value_t = 1000)]
+    runs: u64,
+    /// Cycles per run, from the start point.
+    #[arg(long, default_value_t = 500_000)]
+    budget: u64,
+    /// Random seed: the same seed finds the same crashes in the same order.
+    #[arg(long, default_value_t = 1)]
+    seed: u64,
+    /// Start every run at this cycle (default: power-on).
+    #[arg(long, conflicts_with = "start_symbol")]
+    start_cycle: Option<u64>,
+    /// Start every run when execution first reaches this function.
+    #[arg(long, value_name = "NAME")]
+    start_symbol: Option<String>,
+    /// Inputs and faults to use: accel, temp, gpio, uart, brownout,
+    /// flash-brownout, bitflip (SRAM), or all.
+    #[arg(long, default_value = "accel,temp,gpio,uart,brownout,flash-brownout")]
+    mutate: String,
+    /// UART0 output that marks a crash (repeatable; default: PANIC).
+    #[arg(long = "crash-on", value_name = "TEXT")]
+    crash_on: Vec<String>,
+    /// Do not treat watchdog resets as crashes.
+    #[arg(long)]
+    allow_watchdog: bool,
+    /// Do not treat exceptions as crashes (for firmware that handles them).
+    #[arg(long)]
+    allow_traps: bool,
+    /// Keep crash reproducers as found instead of minimising them.
+    #[arg(long)]
+    no_minimize: bool,
+    /// Directory for crash reproducers.
+    #[arg(long, default_value = "fuzz-out")]
+    out: PathBuf,
 }
 
 #[derive(clap::Args)]
@@ -88,6 +133,14 @@ struct RunArgs {
     /// GDB server port.
     #[arg(long, default_value_t = 3333, requires = "gdb")]
     gdb_port: u16,
+    /// Open the firmware in the browser debugger (registers, memory,
+    /// disassembly, UART output and a rewindable timeline) on
+    /// http://127.0.0.1:PORT instead of running it.
+    #[arg(long, conflicts_with_all = ["gdb", "trace", "uart_socket", "uart_listen", "input_stream", "profile", "lcov", "record_inputs"])]
+    web: bool,
+    /// Browser debugger port.
+    #[arg(long, default_value_t = 8080, requires = "web")]
+    web_port: u16,
     /// TOML fault-injection script (brownouts, bit flips).
     #[arg(long, value_name = "FILE.toml")]
     fault_script: Option<PathBuf>,
@@ -109,6 +162,43 @@ struct RunArgs {
     /// button on pin 1 at cycle 50000 (repeatable).
     #[arg(long = "gpio", value_name = "PIN=LEVEL@CYCLE")]
     gpio: Vec<String>,
+    /// Replay an input trace: sensor readings, GPIO levels and UART0 bytes
+    /// at virtual cycles (repeatable; written by --record-inputs or by hand).
+    #[arg(long = "inputs", value_name = "FILE")]
+    inputs: Vec<PathBuf>,
+    /// Import a CSV log from a real sensor: `accel=FILE.csv` (time, x, y, z
+    /// in mg) or `temp=FILE.csv` (time, millidegrees C). The first column
+    /// header is cycle, time_s, time_ms or time_us (repeatable).
+    #[arg(long = "inputs-csv", value_name = "SOURCE=FILE")]
+    inputs_csv: Vec<String>,
+    /// Feed live input lines (`accel 12 -40 1003`, `temp 21500`,
+    /// `gpio 1 1`, optionally prefixed by a cycle) from FILE, a FIFO, or `-`
+    /// for stdin, as the firmware runs. Use --record-inputs to keep them.
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["uart_socket", "uart_listen", "gdb", "trace"])]
+    input_stream: Option<PathBuf>,
+    /// Write every input the board received (from all the options above and
+    /// a UART socket link) to an input trace that replays the run exactly.
+    #[arg(long, value_name = "FILE", conflicts_with = "gdb")]
+    record_inputs: Option<PathBuf>,
+    /// Clock rate used to convert CSV timestamps to cycles, and to pace a
+    /// live --input-stream against wall-clock time.
+    #[arg(long, default_value_t = 10_000_000)]
+    cpu_hz: u64,
+    /// Profile the run: hot functions, instruction and branch coverage,
+    /// branches never exercised both ways (report on stderr).
+    #[arg(long, conflicts_with_all = ["gdb", "trace", "uart_socket", "uart_listen", "input_stream"])]
+    profile: bool,
+    /// Number of functions in the --profile report.
+    #[arg(long, default_value_t = 15, value_name = "N")]
+    profile_top: usize,
+    /// Write coverage as an LCOV tracefile (for genhtml, IDEs, CI). Line and
+    /// branch records need firmware built with -g.
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["gdb", "trace", "uart_socket", "uart_listen", "input_stream"])]
+    lcov: Option<PathBuf>,
+    /// With --input-stream: run as fast as possible instead of pacing
+    /// virtual time to wall-clock time at --cpu-hz.
+    #[arg(long, requires = "input_stream")]
+    no_pace: bool,
 }
 
 fn parse_gpio(s: &str) -> Option<(u8, bool, u64)> {
@@ -134,11 +224,13 @@ impl UartBackend for Tee {
 }
 
 /// Exit codes: 0 = firmware halted (asleep in wfi with nothing left to wake it),
-/// 2 = cycle limit reached, 3 = CPU lockup, 1 = usage/load error.
+/// 2 = cycle limit reached, 3 = CPU lockup, 1 = usage/load error;
+/// `fuzz`: 0 = no crash found, 4 = crashes found.
 fn main() -> ExitCode {
     let result = match Cli::parse().command {
         Command::Run(args) => run_cmd(args),
         Command::Mesh(args) => mesh_cmd(args),
+        Command::Fuzz(args) => fuzz_cmd(args),
     };
     match result {
         Ok(code) => code,
@@ -163,6 +255,7 @@ fn run_cmd(args: RunArgs) -> Result<ExitCode, Box<dyn std::error::Error>> {
         }
         (None, None) => None,
     };
+    let mut web_log = None;
     let (backend, mut uart_link): (Box<dyn UartBackend>, _) = match linked {
         Some(stream) => {
             let log: Option<Box<dyn Write + Send>> = match &args.uart_log {
@@ -175,6 +268,11 @@ fn run_cmd(args: RunArgs) -> Result<ExitCode, Box<dyn std::error::Error>> {
             };
             let (tx, rx) = link::UartLink::new(stream, log)?;
             (Box::new(Tee(tx)), Some(rx))
+        }
+        None if args.web => {
+            let (rec, log) = web::UartRecorder::new(true);
+            web_log = Some(log);
+            (Box::new(rec), None)
         }
         None => (Box::new(StdoutBackend), None),
     };
@@ -201,12 +299,36 @@ fn run_cmd(args: RunArgs) -> Result<ExitCode, Box<dyn std::error::Error>> {
         );
     }
 
+    let mut trace = InputTrace::new();
     for g in &args.gpio {
         let (pin, level, at) =
             parse_gpio(g).ok_or_else(|| format!("bad --gpio {g:?}: expected PIN=LEVEL@CYCLE"))?;
-        if let Some(gpio) = machine.bus.device_mut::<embsim_peripherals::Gpio>() {
-            gpio.schedule_input(at, pin, level);
-        }
+        trace.push(at, Stimulus::Gpio { pin, level });
+    }
+    for path in &args.inputs {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let t = InputTrace::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        eprintln!("[embsim] inputs {}: {} event(s)", path.display(), t.len());
+        trace.extend(t);
+    }
+    for spec in &args.inputs_csv {
+        let (source, path) = spec
+            .split_once('=')
+            .ok_or_else(|| format!("bad --inputs-csv {spec:?}: expected SOURCE=FILE"))?;
+        let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+        let t = InputTrace::from_csv(source, &text, args.cpu_hz, 0)
+            .map_err(|e| format!("{path}: {e}"))?;
+        eprintln!("[embsim] {source} samples from {path}: {}", t.len());
+        trace.extend(t);
+    }
+    let use_player =
+        !trace.is_empty() || args.input_stream.is_some() || args.record_inputs.is_some();
+    if use_player {
+        InputPlayer::install(&mut machine, trace)?;
+    }
+    if let (Some(l), Some(_)) = (&mut uart_link, &args.record_inputs) {
+        l.record();
     }
 
     if let Some(path) = &args.uart_replay {
@@ -219,13 +341,53 @@ fn run_cmd(args: RunArgs) -> Result<ExitCode, Box<dyn std::error::Error>> {
     if args.gdb {
         return serve_gdb(machine, args.gdb_port);
     }
+    if let Some(log) = web_log {
+        let title = args
+            .elf
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut session = web::session(machine, &image, title, log);
+        let listener = std::net::TcpListener::bind(("127.0.0.1", args.web_port))
+            .map_err(|e| format!("cannot listen on 127.0.0.1:{}: {e}", args.web_port))?;
+        eprintln!(
+            "[embsim] debugger at http://{} (Ctrl-C to quit)",
+            listener.local_addr()?
+        );
+        embsim_debug::web::serve(&listener, &mut session)?;
+        return Ok(ExitCode::SUCCESS);
+    }
 
     // Host wall-clock time is only used here, for the MIPS report; it never
     // influences simulation.
     let started = std::time::Instant::now();
     let stderr = std::io::stderr();
     let mut lock = stderr.lock();
-    let report = if let Some(l) = &mut uart_link {
+    let mut profiler = (args.profile || args.lcov.is_some()).then(profile::Profiler::new);
+    let report = if let Some(p) = &mut profiler {
+        p.run(&mut machine, args.max_cycles)
+    } else if let Some(path) = &args.input_stream {
+        let src: Box<dyn std::io::BufRead + Send> = if path.as_os_str() == "-" {
+            Box::new(std::io::BufReader::new(std::io::stdin()))
+        } else {
+            let f = std::fs::File::open(path)
+                .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+            Box::new(std::io::BufReader::new(f))
+        };
+        let mut live = inputs::LiveInputs::spawn(src);
+        let r = inputs::run_live(
+            &mut machine,
+            &mut live,
+            inputs::LiveOptions {
+                max_cycles: args.max_cycles,
+                slice: link::DEFAULT_SLICE,
+                pace_hz: (!args.no_pace).then_some(args.cpu_hz),
+                idle_timeout: Duration::from_secs(30),
+            },
+        )?;
+        eprintln!("[embsim] input stream: {} event(s)", live.received());
+        r
+    } else if let Some(l) = &mut uart_link {
         link::run_linked(
             &mut machine,
             l,
@@ -247,6 +409,46 @@ fn run_cmd(args: RunArgs) -> Result<ExitCode, Box<dyn std::error::Error>> {
     drop(lock);
     std::io::stdout().flush()?;
     let secs = started.elapsed().as_secs_f64();
+    if let Some(p) = &profiler {
+        let syms = profile::Symbols::from_elf(&image)?;
+        let lines = profile::LineTable::from_elf(&image)?;
+        let r = p.report(&syms, &lines);
+        if args.profile {
+            eprint!("{}", r.to_text(args.profile_top));
+        }
+        if let Some(path) = &args.lcov {
+            let name: String = args
+                .elf
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default()
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                .collect();
+            std::fs::write(path, r.to_lcov(&name))
+                .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+            eprintln!("[embsim] coverage written to {}", path.display());
+        }
+    }
+    if let Some(path) = &args.record_inputs {
+        let mut rec = machine
+            .bus
+            .device_mut::<InputPlayer>()
+            .map(|p| p.trace().clone())
+            .unwrap_or_default();
+        if let Some(l) = &uart_link {
+            for (at, bytes) in l.delivered() {
+                rec.push(*at, Stimulus::Uart0(bytes.clone()));
+            }
+        }
+        std::fs::write(path, rec.to_text())
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        eprintln!(
+            "[embsim] recorded {} input event(s) to {}",
+            rec.len(),
+            path.display()
+        );
+    }
     let mips = if secs > 0.0 {
         report.instret as f64 / secs / 1e6
     } else {
@@ -353,4 +555,135 @@ fn mesh_cmd(args: MeshArgs) -> Result<ExitCode, Box<dyn std::error::Error>> {
         report.cycles, report.bytes
     );
     Ok(ExitCode::from(code))
+}
+
+fn fuzz_cmd(args: FuzzArgs) -> Result<ExitCode, Box<dyn std::error::Error>> {
+    use embsim_cli::fuzz::{reproduce, FuzzConfig, Fuzzer, Mutators, Start};
+    let image =
+        std::fs::read(&args.elf).map_err(|e| format!("cannot read {}: {e}", args.elf.display()))?;
+    let build = || -> Result<Machine, Box<dyn std::error::Error>> {
+        let mut m = Board::build(BoardConfig {
+            capture_uart: true,
+            ..BoardConfig::default()
+        })?;
+        load_elf(&mut m, &image)?;
+        Ok(m)
+    };
+    let start = match (&args.start_symbol, args.start_cycle) {
+        (Some(name), _) => {
+            let syms = profile::Symbols::from_elf(&image)?;
+            let f = syms
+                .functions()
+                .iter()
+                .find(|f| &f.name == name)
+                .ok_or_else(|| format!("no function named {name:?} in the ELF"))?;
+            Start::Pc(f.start)
+        }
+        (None, c) => Start::Cycle(c.unwrap_or(0)),
+    };
+    let cfg = FuzzConfig {
+        budget: args.budget,
+        seed: args.seed,
+        start,
+        mutators: Mutators::parse(&args.mutate)?,
+        crash_on: if args.crash_on.is_empty() {
+            vec!["PANIC".into()]
+        } else {
+            args.crash_on.clone()
+        },
+        watchdog_is_crash: !args.allow_watchdog,
+        traps_are_crashes: !args.allow_traps,
+        minimize: !args.no_minimize,
+        text: profile::Symbols::from_elf(&image).ok().and_then(|s| {
+            let lo = s.functions().iter().map(|f| f.start).min()?;
+            let hi = s.functions().iter().map(|f| f.end).max()?;
+            Some((lo, hi))
+        }),
+    };
+    let syms = profile::Symbols::from_elf(&image).unwrap_or_default();
+    let mut fz = Fuzzer::new(build()?, cfg.clone())?;
+    let (from, to) = (fz.start_cycle(), fz.end_cycle());
+    eprintln!(
+        "[fuzz] {}: runs {from}..{to} cycles from a snapshot, seed {}",
+        args.elf.display(),
+        args.seed
+    );
+    std::fs::create_dir_all(&args.out)
+        .map_err(|e| format!("cannot create {}: {e}", args.out.display()))?;
+    let started = std::time::Instant::now();
+    let mut saved = 0usize;
+    let stem = args
+        .elf
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "fw".into());
+    let report_new =
+        |fz: &mut Fuzzer, saved: &mut usize| -> Result<(), Box<dyn std::error::Error>> {
+            // Crashes are kept sorted by signature; save any not yet on disk.
+            for c in fz.crashes().cloned().collect::<Vec<_>>() {
+                let base = args.out.join(format!("{stem}-crash-{}", c.found_at_run));
+                let inputs = base.with_extension("inputs");
+                if inputs.exists() {
+                    continue;
+                }
+                let faults = base.with_extension("toml");
+                std::fs::write(&inputs, c.case.inputs.to_text())?;
+                std::fs::write(&faults, c.case.fault_script().to_toml())?;
+                let again = reproduce(build()?, &c.case, to, &cfg)?;
+                let ok = again.as_ref() == Some(&c.kind);
+                let place = match c.kind {
+                    embsim_cli::fuzz::CrashKind::Trap { from: Some(f), .. } => {
+                        format!(" [jump from {}]", syms.describe(f))
+                    }
+                    embsim_cli::fuzz::CrashKind::Trap { pc, .. }
+                    | embsim_cli::fuzz::CrashKind::Lockup { pc, .. } => {
+                        format!(" [in {}]", syms.describe(pc))
+                    }
+                    _ => String::new(),
+                };
+                eprintln!(
+                    "[fuzz] run {}: CRASH {}{place} ({} input(s), {} fault(s)){}",
+                    c.found_at_run,
+                    c.kind.signature(),
+                    c.case.inputs.len(),
+                    c.case.faults.len(),
+                    if ok {
+                        ""
+                    } else {
+                        " [did not reproduce from power-on]"
+                    }
+                );
+                eprintln!(
+                "[fuzz]   reproduce: embsim run {} --inputs {} --fault-script {} --max-cycles {to}",
+                args.elf.display(),
+                inputs.display(),
+                faults.display()
+            );
+                *saved += 1;
+            }
+            Ok(())
+        };
+    report_new(&mut fz, &mut saved)?;
+    for i in 1..=args.runs {
+        if fz.step().is_some() {
+            report_new(&mut fz, &mut saved)?;
+        }
+        if i % 250 == 0 || i == args.runs {
+            let st = fz.stats();
+            let secs = started.elapsed().as_secs_f64().max(1e-9);
+            eprintln!(
+                "[fuzz] {i} runs: {} edges, corpus {}, {} crash(es), {:.0} runs/s",
+                st.edges,
+                st.corpus,
+                st.crashes,
+                i as f64 / secs
+            );
+        }
+    }
+    let n = fz.stats().crashes;
+    eprintln!(
+        "[fuzz] done: {n} distinct crash(es); reproducers in {}",
+        args.out.display()
+    );
+    Ok(ExitCode::from(if n > 0 { 4 } else { 0 }))
 }

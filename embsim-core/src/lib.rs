@@ -1,6 +1,7 @@
 //! `embsim-core`: the processor side of the deterministic embedded simulator.
 //!
-//! * [`cpu`]: RV32IMC hart with Machine-mode CSRs and precise traps.
+//! * [`cpu`]: RV32IMAFDC hart with Machine-mode CSRs and precise traps.
+//! * [`fpu`]: F/D arithmetic in software (bit-exact on every host).
 //! * [`decode`]: instruction decoder producing compact [`decode::DecodedOp`]s
 //!   (compressed instructions are expanded to their 32-bit equivalents).
 //! * [`dcache`]: halfword-indexed decode cache with range invalidation.
@@ -21,6 +22,7 @@ pub mod cpu;
 pub mod csr;
 pub mod dcache;
 pub mod decode;
+pub mod fpu;
 pub mod machine;
 pub mod snapshot;
 pub mod trap;

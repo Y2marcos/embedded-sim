@@ -1,4 +1,4 @@
-//! RV32IMC instruction decoder.
+//! RV32IMAFDC instruction decoder.
 //!
 //! Every instruction (32-bit or compressed) decodes into one [`DecodedOp`].
 //! Compressed instructions are expanded to the equivalent base-ISA operation,
@@ -127,6 +127,96 @@ pub enum CsrOp {
     ReadClear,
 }
 
+/// F/D extension operation. Which register file the operands and the
+/// result live in follows from the operation (see [`FpOp::int_result`] and
+/// [`FpOp::int_source`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(missing_docs)]
+pub enum FpOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Sqrt,
+    /// `fsgnj`
+    SgnJ,
+    /// `fsgnjn`
+    SgnJN,
+    /// `fsgnjx`
+    SgnJX,
+    Min,
+    Max,
+    /// `fmadd`: `rs1 * rs2 + rs3`
+    MAdd,
+    /// `fmsub`: `rs1 * rs2 - rs3`
+    MSub,
+    /// `fnmsub`: `-(rs1 * rs2) + rs3`
+    NMSub,
+    /// `fnmadd`: `-(rs1 * rs2) - rs3`
+    NMAdd,
+    /// `fcvt.w.{s,d}`: float to signed 32-bit integer.
+    CvtToW,
+    /// `fcvt.wu.{s,d}`
+    CvtToWu,
+    /// `fcvt.{s,d}.w`: signed 32-bit integer to float.
+    CvtFromW,
+    /// `fcvt.{s,d}.wu`
+    CvtFromWu,
+    /// `fcvt.s.d` (with `double = false`) or `fcvt.d.s` (`double = true`):
+    /// convert from the other format into this one.
+    CvtFmt,
+    /// `fmv.x.w`: raw bits of a single to an integer register.
+    MvToX,
+    /// `fmv.w.x`
+    MvFromX,
+    Eq,
+    Lt,
+    Le,
+    Class,
+}
+
+impl FpOp {
+    /// The result goes to an integer register.
+    pub const fn int_result(self) -> bool {
+        matches!(
+            self,
+            FpOp::CvtToW
+                | FpOp::CvtToWu
+                | FpOp::MvToX
+                | FpOp::Eq
+                | FpOp::Lt
+                | FpOp::Le
+                | FpOp::Class
+        )
+    }
+
+    /// `rs1` is an integer register.
+    pub const fn int_source(self) -> bool {
+        matches!(self, FpOp::CvtFromW | FpOp::CvtFromWu | FpOp::MvFromX)
+    }
+
+    /// Whether the rounding-mode field is meaningful (and so must be valid).
+    pub const fn uses_rm(self) -> bool {
+        matches!(
+            self,
+            FpOp::Add
+                | FpOp::Sub
+                | FpOp::Mul
+                | FpOp::Div
+                | FpOp::Sqrt
+                | FpOp::MAdd
+                | FpOp::MSub
+                | FpOp::NMSub
+                | FpOp::NMAdd
+                | FpOp::CvtToW
+                | FpOp::CvtToWu
+                | FpOp::CvtFromW
+                | FpOp::CvtFromWu
+                | FpOp::CvtFmt
+        )
+    }
+}
+
 /// A decoded instruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(missing_docs)]
@@ -203,6 +293,31 @@ pub enum DecodedOp {
         rd: Reg,
         rs1: Reg,
         rs2: Reg,
+    },
+    /// `flw` / `fld` (F/D extensions).
+    FLoad {
+        rd: Reg,
+        rs1: Reg,
+        imm: i32,
+        double: bool,
+    },
+    /// `fsw` / `fsd`.
+    FStore {
+        rs1: Reg,
+        rs2: Reg,
+        imm: i32,
+        double: bool,
+    },
+    /// Any other F/D instruction. `rm` is the raw rounding-mode field
+    /// (7 = dynamic, from `frm`); `double` selects the D format.
+    Fp {
+        op: FpOp,
+        rd: Reg,
+        rs1: Reg,
+        rs2: Reg,
+        rs3: Reg,
+        rm: u8,
+        double: bool,
     },
     Fence,
     FenceI,
@@ -381,6 +496,32 @@ pub fn decode32(inst: u32) -> DecodedOp {
             };
             DecodedOp::Amo { op, rd, rs1, rs2 }
         }
+        0x07 if f3 == 2 || f3 == 3 => DecodedOp::FLoad {
+            rd,
+            rs1,
+            imm: imm_i,
+            double: f3 == 3,
+        },
+        0x27 if f3 == 2 || f3 == 3 => DecodedOp::FStore {
+            rs1,
+            rs2,
+            imm: imm_s,
+            double: f3 == 3,
+        },
+        0x43 | 0x47 | 0x4B | 0x4F => {
+            let fmt = bits(inst, 26, 25);
+            if fmt > 1 {
+                return illegal;
+            }
+            let op = match inst & 0x7F {
+                0x43 => FpOp::MAdd,
+                0x47 => FpOp::MSub,
+                0x4B => FpOp::NMSub,
+                _ => FpOp::NMAdd,
+            };
+            fp(op, rd, rs1, rs2, bits(inst, 31, 27) as Reg, f3, fmt == 1)
+        }
+        0x53 => decode_op_fp(inst, rd, rs1, rs2, f3, f7).unwrap_or(illegal),
         0x0F => match f3 {
             0 => DecodedOp::Fence,
             1 => DecodedOp::FenceI,
@@ -445,7 +586,58 @@ pub fn decode32(inst: u32) -> DecodedOp {
     }
 }
 
-/// Decode a 16-bit compressed instruction (RV32C without F/D).
+fn fp(op: FpOp, rd: Reg, rs1: Reg, rs2: Reg, rs3: Reg, rm: u32, double: bool) -> DecodedOp {
+    DecodedOp::Fp {
+        op,
+        rd,
+        rs1,
+        rs2,
+        rs3,
+        rm: rm as u8,
+        double,
+    }
+}
+
+/// The OP-FP major opcode (`0x53`).
+fn decode_op_fp(inst: u32, rd: Reg, rs1: Reg, rs2: Reg, f3: u32, f7: u32) -> Option<DecodedOp> {
+    let double = match f7 & 0b11 {
+        0 => false,
+        1 => true,
+        _ => return None,
+    };
+    let op = match (f7 >> 2, f3, rs2) {
+        (0b00000, _, _) => FpOp::Add,
+        (0b00001, _, _) => FpOp::Sub,
+        (0b00010, _, _) => FpOp::Mul,
+        (0b00011, _, _) => FpOp::Div,
+        (0b01011, _, 0) => FpOp::Sqrt,
+        (0b00100, 0, _) => FpOp::SgnJ,
+        (0b00100, 1, _) => FpOp::SgnJN,
+        (0b00100, 2, _) => FpOp::SgnJX,
+        (0b00101, 0, _) => FpOp::Min,
+        (0b00101, 1, _) => FpOp::Max,
+        (0b10100, 2, _) => FpOp::Eq,
+        (0b10100, 1, _) => FpOp::Lt,
+        (0b10100, 0, _) => FpOp::Le,
+        (0b11000, _, 0) => FpOp::CvtToW,
+        (0b11000, _, 1) => FpOp::CvtToWu,
+        (0b11010, _, 0) => FpOp::CvtFromW,
+        (0b11010, _, 1) => FpOp::CvtFromWu,
+        // fcvt.s.d has fmt = S and rs2 = D; fcvt.d.s the reverse.
+        (0b01000, _, 1) if !double => FpOp::CvtFmt,
+        (0b01000, _, 0) if double => FpOp::CvtFmt,
+        // fmv.x.d / fmv.d.x exist only on RV64.
+        (0b11100, 0, 0) if !double => FpOp::MvToX,
+        (0b11100, 1, 0) => FpOp::Class,
+        (0b11110, 0, 0) if !double => FpOp::MvFromX,
+        _ => return None,
+    };
+    let _ = inst;
+    Some(fp(op, rd, rs1, rs2, 0, f3, double))
+}
+
+/// Decode a 16-bit compressed instruction (RV32C, including the F and D
+/// load/store forms).
 pub fn decode16(inst: u16) -> DecodedOp {
     let i = u32::from(inst);
     let illegal = DecodedOp::Illegal { raw: i };
@@ -481,6 +673,14 @@ pub fn decode16(inst: u16) -> DecodedOp {
     };
     // c.lw / c.sw offset: uimm[5:3]=12:10, uimm[2]=6, uimm[6]=5
     let clw = ((bits(i, 12, 10) << 3) | (bits(i, 6, 6) << 2) | (bits(i, 5, 5) << 6)) as i32;
+    // c.fld / c.fsd offset: uimm[5:3]=12:10, uimm[7:6]=6:5
+    let cld = ((bits(i, 12, 10) << 3) | (bits(i, 6, 5) << 6)) as i32;
+    // c.lwsp / c.flwsp and c.fldsp offsets
+    let lwsp = ((bits(i, 12, 12) << 5) | (bits(i, 6, 4) << 2) | (bits(i, 3, 2) << 6)) as i32;
+    let ldsp = ((bits(i, 12, 12) << 5) | (bits(i, 6, 5) << 3) | (bits(i, 4, 2) << 6)) as i32;
+    // c.swsp / c.fswsp and c.fsdsp offsets
+    let swsp = ((bits(i, 12, 9) << 2) | (bits(i, 8, 7) << 6)) as i32;
+    let sdsp = ((bits(i, 12, 10) << 3) | (bits(i, 9, 7) << 6)) as i32;
 
     match (i & 0b11, f3) {
         // ---------------- Quadrant 0 ----------------
@@ -499,12 +699,36 @@ pub fn decode16(inst: u16) -> DecodedOp {
                 imm: nzuimm as i32,
             }
         }
+        (0b00, 0b001) => DecodedOp::FLoad {
+            rd: rd_p,
+            rs1: rs1_p,
+            imm: cld,
+            double: true,
+        }, // c.fld
         (0b00, 0b010) => DecodedOp::Load {
             kind: LoadKind::Word,
             rd: rd_p,
             rs1: rs1_p,
             imm: clw,
         },
+        (0b00, 0b011) => DecodedOp::FLoad {
+            rd: rd_p,
+            rs1: rs1_p,
+            imm: clw,
+            double: false,
+        }, // c.flw
+        (0b00, 0b101) => DecodedOp::FStore {
+            rs1: rs1_p,
+            rs2: rd_p,
+            imm: cld,
+            double: true,
+        }, // c.fsd
+        (0b00, 0b111) => DecodedOp::FStore {
+            rs1: rs1_p,
+            rs2: rd_p,
+            imm: clw,
+            double: false,
+        }, // c.fsw
         (0b00, 0b110) => DecodedOp::Store {
             width: AccessWidth::Word,
             rs1: rs1_p,
@@ -611,18 +835,41 @@ pub fn decode16(inst: u16) -> DecodedOp {
             rs1: rd,
             imm: rs2 as i32,
         },
+        (0b10, 0b001) => DecodedOp::FLoad {
+            rd,
+            rs1: 2,
+            imm: ldsp,
+            double: true,
+        }, // c.fldsp
         (0b10, 0b010) => {
             if rd == 0 {
                 return illegal;
             }
-            let off = (bits(i, 12, 12) << 5) | (bits(i, 6, 4) << 2) | (bits(i, 3, 2) << 6);
             DecodedOp::Load {
                 kind: LoadKind::Word,
                 rd,
                 rs1: 2,
-                imm: off as i32,
+                imm: lwsp,
             }
         }
+        (0b10, 0b011) => DecodedOp::FLoad {
+            rd,
+            rs1: 2,
+            imm: lwsp,
+            double: false,
+        }, // c.flwsp
+        (0b10, 0b101) => DecodedOp::FStore {
+            rs1: 2,
+            rs2,
+            imm: sdsp,
+            double: true,
+        }, // c.fsdsp
+        (0b10, 0b111) => DecodedOp::FStore {
+            rs1: 2,
+            rs2,
+            imm: swsp,
+            double: false,
+        }, // c.fswsp
         (0b10, 0b100) => match (bits(i, 12, 12), rd, rs2) {
             (0, 0, 0) => illegal,
             (0, _, 0) => DecodedOp::Jalr {
@@ -649,15 +896,12 @@ pub fn decode16(inst: u16) -> DecodedOp {
                 rs2,
             }, // c.add
         },
-        (0b10, 0b110) => {
-            let off = (bits(i, 12, 9) << 2) | (bits(i, 8, 7) << 6);
-            DecodedOp::Store {
-                width: AccessWidth::Word,
-                rs1: 2,
-                rs2,
-                imm: off as i32,
-            }
-        }
+        (0b10, 0b110) => DecodedOp::Store {
+            width: AccessWidth::Word,
+            rs1: 2,
+            rs2,
+            imm: swsp,
+        },
         _ => illegal,
     }
 }
@@ -764,6 +1008,33 @@ impl fmt::Display for DecodedOp {
             DecodedOp::Amo { op, rd, rs1, rs2 } => {
                 write!(f, "amo{}.w {}, {}, ({})", op.name(), r(rd), r(rs2), r(rs1))
             }
+            DecodedOp::FLoad {
+                rd,
+                rs1,
+                imm,
+                double,
+            } => {
+                let m = if double { "fld" } else { "flw" };
+                write!(f, "{m} {}, {imm}({})", freg_name(rd), r(rs1))
+            }
+            DecodedOp::FStore {
+                rs1,
+                rs2,
+                imm,
+                double,
+            } => {
+                let m = if double { "fsd" } else { "fsw" };
+                write!(f, "{m} {}, {imm}({})", freg_name(rs2), r(rs1))
+            }
+            DecodedOp::Fp {
+                op,
+                rd,
+                rs1,
+                rs2,
+                rs3,
+                double,
+                ..
+            } => fmt_fp(f, op, rd, rs1, rs2, rs3, double),
             DecodedOp::Fence => f.write_str("fence"),
             DecodedOp::FenceI => f.write_str("fence.i"),
             DecodedOp::Ecall => f.write_str("ecall"),
@@ -773,6 +1044,78 @@ impl fmt::Display for DecodedOp {
             DecodedOp::Illegal { raw } => write!(f, "<illegal {raw:#010x}>"),
         }
     }
+}
+
+const FABI: [&str; 32] = [
+    "ft0", "ft1", "ft2", "ft3", "ft4", "ft5", "ft6", "ft7", "fs0", "fs1", "fa0", "fa1", "fa2",
+    "fa3", "fa4", "fa5", "fa6", "fa7", "fs2", "fs3", "fs4", "fs5", "fs6", "fs7", "fs8", "fs9",
+    "fs10", "fs11", "ft8", "ft9", "ft10", "ft11",
+];
+
+/// ABI name of floating-point register `r`.
+pub fn freg_name(r: Reg) -> &'static str {
+    FABI[usize::from(r & 31)]
+}
+
+fn fmt_fp(
+    f: &mut fmt::Formatter<'_>,
+    op: FpOp,
+    rd: Reg,
+    rs1: Reg,
+    rs2: Reg,
+    rs3: Reg,
+    double: bool,
+) -> fmt::Result {
+    let s = if double { "d" } else { "s" };
+    let (x, fr) = (reg_name, freg_name);
+    let name = match op {
+        FpOp::Add => "fadd",
+        FpOp::Sub => "fsub",
+        FpOp::Mul => "fmul",
+        FpOp::Div => "fdiv",
+        FpOp::Sqrt => return write!(f, "fsqrt.{s} {}, {}", fr(rd), fr(rs1)),
+        FpOp::SgnJ => "fsgnj",
+        FpOp::SgnJN => "fsgnjn",
+        FpOp::SgnJX => "fsgnjx",
+        FpOp::Min => "fmin",
+        FpOp::Max => "fmax",
+        FpOp::MAdd | FpOp::MSub | FpOp::NMSub | FpOp::NMAdd => {
+            let m = match op {
+                FpOp::MAdd => "fmadd",
+                FpOp::MSub => "fmsub",
+                FpOp::NMSub => "fnmsub",
+                _ => "fnmadd",
+            };
+            return write!(
+                f,
+                "{m}.{s} {}, {}, {}, {}",
+                fr(rd),
+                fr(rs1),
+                fr(rs2),
+                fr(rs3)
+            );
+        }
+        FpOp::CvtToW => return write!(f, "fcvt.w.{s} {}, {}", x(rd), fr(rs1)),
+        FpOp::CvtToWu => return write!(f, "fcvt.wu.{s} {}, {}", x(rd), fr(rs1)),
+        FpOp::CvtFromW => return write!(f, "fcvt.{s}.w {}, {}", fr(rd), x(rs1)),
+        FpOp::CvtFromWu => return write!(f, "fcvt.{s}.wu {}, {}", fr(rd), x(rs1)),
+        FpOp::CvtFmt => {
+            let from = if double { "s" } else { "d" };
+            return write!(f, "fcvt.{s}.{from} {}, {}", fr(rd), fr(rs1));
+        }
+        FpOp::MvToX => return write!(f, "fmv.x.w {}, {}", x(rd), fr(rs1)),
+        FpOp::MvFromX => return write!(f, "fmv.w.x {}, {}", fr(rd), x(rs1)),
+        FpOp::Class => return write!(f, "fclass.{s} {}, {}", x(rd), fr(rs1)),
+        FpOp::Eq | FpOp::Lt | FpOp::Le => {
+            let m = match op {
+                FpOp::Eq => "feq",
+                FpOp::Lt => "flt",
+                _ => "fle",
+            };
+            return write!(f, "{m}.{s} {}, {}, {}", x(rd), fr(rs1), fr(rs2));
+        }
+    };
+    write!(f, "{name}.{s} {}, {}, {}", fr(rd), fr(rs1), fr(rs2))
 }
 
 fn alu_name(op: AluOp) -> &'static str {
@@ -1201,7 +1544,6 @@ mod tests {
             0x6501,    // c.lui a0, 0
             0x4002,    // c.lwsp x0
             0x8002,    // c.jr x0
-            0x2000,    // c.fld
             0x9D0D,    // c.subw (RV64)
             0x1006,    // c.slli shamt[5] (RV32 NSE)
         ] {

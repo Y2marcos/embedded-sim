@@ -41,6 +41,8 @@ pub struct UartLink {
     closed: bool,
     /// End of the last delivered byte: chunks never overlap on the wire.
     tail: u64,
+    /// Delivered chunks, kept when recording (see [`UartLink::record`]).
+    delivered: Option<Vec<(u64, Vec<u8>)>>,
 }
 
 /// Connect to a socket that another `embsim` is listening on, retrying for
@@ -102,8 +104,19 @@ impl UartLink {
                 log,
                 closed: false,
                 tail: 0,
+                delivered: None,
             },
         ))
+    }
+
+    /// Keep every delivered chunk and its cycle (for `--record-inputs`).
+    pub fn record(&mut self) {
+        self.delivered.get_or_insert_with(Vec::new);
+    }
+
+    /// Chunks delivered so far, if recording.
+    pub fn delivered(&self) -> &[(u64, Vec<u8>)] {
+        self.delivered.as_deref().unwrap_or(&[])
     }
 
     /// Whether the peer has closed its end.
@@ -116,6 +129,9 @@ impl UartLink {
         if let Some(u) = m.bus.device_mut::<Uart>() {
             u.schedule_rx(at, bytes);
             self.tail = at + u.frame_cycles() * bytes.len() as u64;
+        }
+        if let Some(d) = &mut self.delivered {
+            d.push((at, bytes.to_vec()));
         }
         if let Some(log) = &mut self.log {
             writeln!(log, "{at} {}", hex(bytes))?;

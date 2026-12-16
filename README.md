@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/Y2marcos/embedded-sim/actions/workflows/ci.yml/badge.svg)](https://github.com/Y2marcos/embedded-sim/actions/workflows/ci.yml)
 
-Runs unmodified bare-metal **RV32IMAC** ELF firmware on a virtual MCU board,
+Runs unmodified bare-metal **RV32IMAFDC** ELF firmware on a virtual MCU board,
 including stock FreeRTOS and Zephyr kernels, at about 150 MIPS on one host
 core.
 All timing comes from a virtual cycle counter, so every run of the same
@@ -18,6 +18,7 @@ image is bit-for-bit identical.
 | 4 | CoW snapshots, deterministic replay, GDB RSP server with reverse execution | done |
 | + | A extension and Zicntr counters (FreeRTOS runs), UART socket links between boards, read/access watchpoints, OTA bootloader demo, VS Code setup, CI and benchmark | done |
 | 3rd round | 4x faster interpreter, Zephyr board support, GPIO/SPI/I2C with sensor models, ns16550 UART1, lockstep multi-board mesh, user guide, examples, release packaging | done |
+| 4th round | F/D floating point, record/replay of sensor input, profiling and LCOV coverage, coverage-guided fuzzer with fault injection, browser debugger with a rewindable timeline | done |
 
 New here? Start with the [user guide](docs/guide.md) and the
 [firmware template](examples/template/).

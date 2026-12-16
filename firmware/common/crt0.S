@@ -3,6 +3,10 @@
     .globl _start
 _start:
     la      sp, _stack_top
+#ifdef __riscv_flen
+    li      t0, 0x2000              # mstatus.FS = Initial: enable the FPU
+    csrs    mstatus, t0
+#endif
     la      t0, trap_entry
     csrw    mtvec, t0
     la      a0, _data_load

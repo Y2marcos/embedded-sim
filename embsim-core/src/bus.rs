@@ -110,6 +110,13 @@ pub trait BusDevice {
         let _ = now;
     }
 
+    /// The simulation has left the timeline it explored before: a debugger
+    /// rewound and then changed something (a brownout, a register write), so
+    /// what happens next is new. Devices that hold back output replayed after
+    /// a rewind (UART backends) treat everything from here on as new.
+    /// Default: no-op.
+    fn history_diverged(&mut self) {}
+
     /// Byte range (device offsets, inclusive) whose contents changed without
     /// a bus write since the last call, e.g. a flash program or erase
     /// completing. The bus forwards it to the decode-cache coherence log.
@@ -893,6 +900,16 @@ impl SystemBus {
         // Volatile memory was cleared behind the decode cache's back.
         self.written = Some((0, u32::MAX));
         self.reindex();
+    }
+
+    /// Tell every device that the timeline diverged
+    /// ([`BusDevice::history_diverged`]).
+    pub fn history_diverged(&mut self) {
+        for r in &mut self.regions {
+            if let Some(d) = r.device.as_mut() {
+                d.history_diverged();
+            }
+        }
     }
 
     /// Find the first device of concrete type `T`. The device is treated as

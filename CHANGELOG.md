@@ -40,6 +40,19 @@ First release.
 - FreeRTOS (upstream kernel, unmodified).
 - Zephyr: out-of-tree `embsim_rv32` board; builds with host clang/lld.
 
+### Fourth round
+- F and D extensions in software IEEE 754 (bit-exact on every host),
+  `mstatus.FS`, `fflags`/`frm`/`fcsr`, FP registers in GDB.
+- Input traces: replay timestamped sensor, GPIO and UART input; import CSV
+  sensor logs; live input streams recorded to a replayable trace.
+- `--profile` (hot functions, coverage, one-way branches) and `--lcov`.
+- `embsim fuzz`: coverage-guided fuzzing of inputs and faults from
+  snapshots, with minimised, verified crash reproducers.
+- `--web`: browser debugger with registers, memory, disassembly, UART output
+  and a rewindable, clickable timeline.
+- Fix: after a debugger intervention (brownout, register write) on a rewound
+  timeline, UART output of the new future was suppressed.
+
 ### Docs and examples
 - User guide (`docs/guide.md`), bare-metal firmware template, Zephyr
   application example.
