@@ -33,3 +33,6 @@ workspace = true
 [[bench]]
 name = "mips"
 harness = false
+
+[dev-dependencies]
+serde_json.workspace = true

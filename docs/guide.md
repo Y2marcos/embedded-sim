@@ -20,8 +20,13 @@ Contents:
 9. [Fault injection](#fault-injection)
 10. [FreeRTOS](#freertos)
 11. [Zephyr](#zephyr)
-12. [Using embsim as a library](#library)
-13. [Troubleshooting](#troubleshooting)
+12. [Record and replay real sensor data](#record-and-replay)
+13. [Profiling and coverage](#profiling-and-coverage)
+14. [Fuzzing](#fuzzing)
+15. [Browser debugger](#browser-debugger)
+16. [Floating point](#floating-point)
+17. [Using embsim as a library](#library)
+18. [Troubleshooting](#troubleshooting)
 
 ## Install
 
@@ -164,6 +169,12 @@ embsim mesh <ELF>... [--link A-B]... [--latency N] [--max-cycles N]
 | `--gdb`, `--gdb-port N` | Wait for GDB instead of running (default port 3333). |
 | `--uart-listen PATH`, `--uart-socket PATH` | Link UART0 to another embsim process over a Unix socket. |
 | `--uart-log FILE`, `--uart-replay FILE` | Record what UART0 received in a linked run, and replay it later without the peer. |
+| `--inputs FILE`, `--inputs-csv SOURCE=FILE` | Replay an input trace, or import a CSV sensor log (see [Record and replay](#record-and-replay)). |
+| `--input-stream FILE\|-`, `--record-inputs FILE`, `--cpu-hz N`, `--no-pace` | Feed live input lines while running, and save everything received as a replayable trace. |
+| `--profile`, `--profile-top N`, `--lcov FILE` | Hot functions and coverage report; LCOV output (see [Profiling](#profiling-and-coverage)). |
+| `--web`, `--web-port N` | Open the browser debugger instead of running (default port 8080). |
+
+`embsim fuzz <ELF>` is described in [Fuzzing](#fuzzing).
 
 The run summary on stderr includes host MIPS. Expect around 150 MIPS for
 compute-bound code on a recent x86 core, less for interrupt-heavy code.
@@ -328,6 +339,97 @@ Notes:
   `zephyr/soc/embsim/`.
 * There are no Zephyr drivers yet for the GPIO, SPI and I2C blocks; use
   their registers directly, or write a driver against the register maps.
+
+## Record and replay
+
+A small input device (`InputPlayer`, mapped at `0x4000_E000`, invisible to
+firmware) applies timestamped stimuli: accelerometer and temperature
+readings, GPIO levels and UART0 bytes. An input trace is plain text:
+
+```
+# embsim input trace v1
+20000 accel 12 -40 1003
+40000 temp 23750
+60000 gpio 1 1
+80000 uart0 "hello\n"
+```
+
+```sh
+# Import a real sensor log (first column: cycle, time_s, time_ms or time_us)
+embsim run fw.elf --inputs-csv accel=walk.csv --inputs-csv temp=room.csv
+# Feed lines live from a device bridge (or stdin with -), paced to --cpu-hz,
+# and record exactly what the firmware saw
+my-sensor-bridge | embsim run fw.elf --input-stream - --record-inputs run.inputs
+# Replay it later, bit for bit, as often as needed
+embsim run fw.elf --inputs run.inputs
+```
+
+Live lines are `accel X Y Z`, `temp MILLIDEGREES`, `gpio PIN LEVEL` or
+`uart0 TEXT`, optionally prefixed with a cycle. A live run itself depends on
+when lines arrive; the recorded trace does not.
+
+## Profiling and coverage
+
+```sh
+embsim run fw.elf --profile            # report on stderr
+embsim run fw.elf --lcov fw.info       # genhtml fw.info -o cov/
+```
+
+The report lists the hottest functions (cycles, instructions, calls), the
+share of instructions executed, functions never entered, and conditional
+branches that only ever went one way, with source lines when the ELF has
+DWARF line info (`-g`). Cycles spent asleep in `wfi` and in interrupt entry
+are reported separately. Profiling does not change the run.
+
+## Fuzzing
+
+```sh
+embsim fuzz fw.elf --runs 5000 --budget 500000 --seed 1
+```
+
+Each run restores a snapshot (power-on, `--start-cycle` or
+`--start-symbol main`), applies a mutated set of inputs and faults
+(`--mutate accel,temp,gpio,uart,brownout,flash-brownout,bitflip` or `all`)
+and keeps any case that reaches new code (edge hit counts). A crash is an
+exception, a lockup, a watchdog reset (unless `--allow-watchdog`) or UART0
+output matching `--crash-on TEXT` (default `PANIC`). Crashes are de-duplicated
+by location, minimised, checked to reproduce from power-on, and saved in
+`--out` (default `fuzz-out/`) as an input trace and a fault script, with the
+command that replays them:
+
+```sh
+embsim run fw.elf --inputs fuzz-out/fw-crash-12.inputs --fault-script fuzz-out/fw-crash-12.toml
+```
+
+The same seed finds the same crashes in the same order. The exit code is 4
+when crashes were found. `firmware/fuzz/target.c` has three planted bugs to try
+it on.
+
+## Browser debugger
+
+```sh
+embsim run fw.elf --web          # then open http://127.0.0.1:8080
+```
+
+The page shows the disassembly (click the gutter for a breakpoint),
+registers with changes highlighted, CSRs, FP registers, a memory viewer
+(type an address, a register name or a symbol), UART0 output and a timeline
+of traps, interrupts, resets, UART lines and your own actions. Click or drag
+on the timeline, or click an event, to jump to that moment; scroll to zoom.
+Keys: `S` step, `B` step back, `C` continue, `P` pause, `R` reverse continue.
+**Brownout** cuts power at the current moment and replaces the future.
+All other options of `run` (inputs, fault scripts) apply. The server only
+answers on localhost and refuses requests from other web sites.
+
+## Floating point
+
+The core implements the F and D extensions (`misa` reports RV32IMAFDC) in
+software IEEE 754, bit-exact on every host: all rounding modes, exception
+flags, NaN boxing and canonical NaNs. Build with
+`-march=rv32imafdc -mabi=ilp32d` and set `mstatus.FS` in startup code
+(`firmware/common/crt0.S` does it when `__riscv_flen` is defined); FP
+instructions trap as illegal while `FS` is off. GDB sees the FP registers and
+`fflags`/`frm`/`fcsr`. RV64 is not supported.
 
 ## Library
 

@@ -1,7 +1,7 @@
 //! `embsim`: run bare-metal RV32IMC ELF firmware on the reference board.
 
 use clap::{Parser, Subcommand};
-use embsim_cli::{inputs, link, load_elf, profile, run};
+use embsim_cli::{inputs, link, load_elf, profile, run, web};
 use embsim_core::{Machine, RunExit, SnapshotRing};
 use embsim_debug::Debugger;
 use embsim_peripherals::board::map::FAULT_BASE;
@@ -133,6 +133,14 @@ struct RunArgs {
     /// GDB server port.
     #[arg(long, default_value_t = 3333, requires = "gdb")]
     gdb_port: u16,
+    /// Open the firmware in the browser debugger (registers, memory,
+    /// disassembly, UART output and a rewindable timeline) on
+    /// http://127.0.0.1:PORT instead of running it.
+    #[arg(long, conflicts_with_all = ["gdb", "trace", "uart_socket", "uart_listen", "input_stream", "profile", "lcov", "record_inputs"])]
+    web: bool,
+    /// Browser debugger port.
+    #[arg(long, default_value_t = 8080, requires = "web")]
+    web_port: u16,
     /// TOML fault-injection script (brownouts, bit flips).
     #[arg(long, value_name = "FILE.toml")]
     fault_script: Option<PathBuf>,
@@ -247,6 +255,7 @@ fn run_cmd(args: RunArgs) -> Result<ExitCode, Box<dyn std::error::Error>> {
         }
         (None, None) => None,
     };
+    let mut web_log = None;
     let (backend, mut uart_link): (Box<dyn UartBackend>, _) = match linked {
         Some(stream) => {
             let log: Option<Box<dyn Write + Send>> = match &args.uart_log {
@@ -259,6 +268,11 @@ fn run_cmd(args: RunArgs) -> Result<ExitCode, Box<dyn std::error::Error>> {
             };
             let (tx, rx) = link::UartLink::new(stream, log)?;
             (Box::new(Tee(tx)), Some(rx))
+        }
+        None if args.web => {
+            let (rec, log) = web::UartRecorder::new(true);
+            web_log = Some(log);
+            (Box::new(rec), None)
         }
         None => (Box::new(StdoutBackend), None),
     };
@@ -326,6 +340,22 @@ fn run_cmd(args: RunArgs) -> Result<ExitCode, Box<dyn std::error::Error>> {
 
     if args.gdb {
         return serve_gdb(machine, args.gdb_port);
+    }
+    if let Some(log) = web_log {
+        let title = args
+            .elf
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut session = web::session(machine, &image, title, log);
+        let listener = std::net::TcpListener::bind(("127.0.0.1", args.web_port))
+            .map_err(|e| format!("cannot listen on 127.0.0.1:{}: {e}", args.web_port))?;
+        eprintln!(
+            "[embsim] debugger at http://{} (Ctrl-C to quit)",
+            listener.local_addr()?
+        );
+        embsim_debug::web::serve(&listener, &mut session)?;
+        return Ok(ExitCode::SUCCESS);
     }
 
     // Host wall-clock time is only used here, for the MIPS report; it never

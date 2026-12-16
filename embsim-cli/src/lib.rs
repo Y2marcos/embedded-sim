@@ -9,6 +9,7 @@ pub mod inputs;
 pub mod link;
 pub mod profile;
 pub mod runner;
+pub mod web;
 
 pub use elf::{load_elf, ElfError, LoadedImage};
 pub use runner::{run, RunReport};

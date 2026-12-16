@@ -40,6 +40,8 @@ pub enum Stop {
     Interrupted,
     /// Reverse execution reached the start of recorded history.
     HistoryBegin,
+    /// The cycle limit given to [`Debugger::resume_observed`] was reached.
+    CycleReached,
 }
 
 /// What a watchpoint watches (GDB `Z2`, `Z3`, `Z4`).
@@ -310,6 +312,26 @@ impl Debugger {
         self.breakpoints.insert(addr);
     }
 
+    /// Remove a breakpoint; `false` if there was none at `addr`.
+    pub fn remove_breakpoint(&mut self, addr: u32) -> bool {
+        self.breakpoints.remove(&addr)
+    }
+
+    /// Breakpoint addresses, ascending.
+    pub fn breakpoints(&self) -> impl Iterator<Item = u32> + '_ {
+        self.breakpoints.iter().copied()
+    }
+
+    /// Why execution last stopped.
+    pub fn last_stop(&self) -> Stop {
+        self.last_stop
+    }
+
+    /// Host actions applied so far, with their timeline positions.
+    pub fn interventions(&self) -> &[(u64, Intervention)] {
+        &self.interventions
+    }
+
     /// Add a write watchpoint over `[addr, addr + len)`.
     pub fn add_watchpoint(&mut self, addr: u32, len: u32) {
         self.add_watch(addr, len, WatchKind::Write);
@@ -337,6 +359,8 @@ impl Debugger {
         let now = self.machine.steps();
         self.interventions.retain(|(s, _)| *s <= now);
         apply(&mut self.machine, &iv);
+        // The old future is gone: output from here on is new.
+        self.machine.bus.history_diverged();
         self.interventions.push((now, iv));
         self.ring.truncate_from(now);
         self.ring.take(&mut self.machine);
@@ -351,6 +375,19 @@ impl Debugger {
     /// Run forward: one instruction when `single`, otherwise until a
     /// breakpoint, watchpoint, halt, lockup or `interrupted()` returns true.
     pub fn resume(&mut self, single: bool, interrupted: &mut dyn FnMut() -> bool) -> Stop {
+        self.resume_observed(single, None, interrupted, &mut |_, _| {})
+    }
+
+    /// [`Debugger::resume`] that also stops once the cycle count reaches
+    /// `until` ([`Stop::CycleReached`]) and shows every step's outcome to
+    /// `observer` (after the step).
+    pub fn resume_observed(
+        &mut self,
+        single: bool,
+        until: Option<u64>,
+        interrupted: &mut dyn FnMut() -> bool,
+        observer: &mut dyn FnMut(&Machine, StepOutcome),
+    ) -> Stop {
         let started = Instant::now();
         let retired0 = self.machine.stats().retired;
         let mut n: u64 = 0;
@@ -364,7 +401,11 @@ impl Debugger {
             } else {
                 None
             };
-            let out = m.step();
+            let out = match until {
+                Some(u) => m.step_until(u),
+                None => m.step(),
+            };
+            observer(m, out);
             let retired = m.stats().retired != retired0;
             if self
                 .interventions
@@ -388,6 +429,9 @@ impl Debugger {
             }
             if progressed && self.breakpoints.contains(&m.cpu.pc) {
                 break Stop::Breakpoint;
+            }
+            if until.is_some_and(|u| m.cycles() >= u) {
+                break Stop::CycleReached;
             }
             n += 1;
             if n % 1024 == 0 && interrupted() {
@@ -523,6 +567,21 @@ impl Debugger {
         stop
     }
 
+    /// Move to the first step boundary at or after virtual cycle `cycle`:
+    /// backwards through the snapshot ring, or forwards by running (without
+    /// stopping at breakpoints). Returns the new cycle count.
+    pub fn seek_cycle(&mut self, cycle: u64) -> Result<u64, String> {
+        let now = self.machine.cycles();
+        if cycle < now {
+            return self.rewind_cycles(now - cycle);
+        }
+        let saved = core::mem::take(&mut self.breakpoints);
+        let stop = self.resume_observed(false, Some(cycle), &mut || false, &mut |_, _| {});
+        self.breakpoints = saved;
+        self.last_stop = stop;
+        Ok(self.machine.cycles())
+    }
+
     /// Rewind by `cycles` virtual cycles (to the first step boundary at or
     /// after the target cycle). Returns the new cycle count.
     pub fn rewind_cycles(&mut self, cycles: u64) -> Result<u64, String> {
@@ -633,7 +692,7 @@ impl Debugger {
             }
             Stop::HistoryBegin => b"T05thread:01;replaylog:begin;".to_vec(),
             Stop::Lockup => b"T0bthread:01;".to_vec(),
-            Stop::Interrupted => b"T02thread:01;".to_vec(),
+            Stop::Interrupted | Stop::CycleReached => b"T02thread:01;".to_vec(),
             Stop::Attached | Stop::Step | Stop::Halted => b"T05thread:01;".to_vec(),
         }
     }

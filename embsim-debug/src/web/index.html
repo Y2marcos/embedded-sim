@@ -1,0 +1,552 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>embsim</title>
+<style>
+:root {
+  --bg: #0f1115; --panel: #161a20; --line: #262c35; --text: #d5dae1;
+  --dim: #7d8794; --accent: #5aa9ff; --cur: #23344d; --bp: #e5534b;
+  --trap: #e5534b; --irq: #6cb6ff; --reset: #e0a030; --uart: #57ab5a; --host: #c69bff;
+  --changed: #f2cc60;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+  font: 13px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+body { display: flex; flex-direction: column; }
+button, input { font: inherit; color: inherit; }
+header { display: flex; align-items: center; gap: 12px; padding: 8px 12px;
+  border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+header h1 { font-size: 14px; margin: 0; font-weight: 600; }
+header h1 small { color: var(--dim); font-weight: 400; margin-left: 6px; }
+.pill { padding: 2px 8px; border-radius: 10px; font-size: 12px; background: var(--line); }
+.pill.running { background: #1f4a2a; color: #8fe39b; }
+.pill.halted, .pill.lockup { background: #4a1f1f; color: #ff9a92; }
+.pill.sleeping { background: #2a2f4a; color: #aab4ff; }
+.where { font-family: var(--mono); color: var(--dim); }
+.where b { color: var(--text); font-weight: 500; }
+.controls { display: flex; gap: 4px; margin-left: auto; align-items: center; flex-wrap: wrap; }
+.controls button { background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
+  padding: 4px 10px; cursor: pointer; }
+.controls button:hover { border-color: var(--accent); }
+.controls button:disabled { opacity: .4; cursor: default; border-color: var(--line); }
+.controls button.danger { color: #ff9a92; }
+.controls kbd { color: var(--dim); font-size: 11px; margin-left: 4px; font-family: var(--mono); }
+.controls input { width: 110px; background: var(--panel); border: 1px solid var(--line);
+  border-radius: 6px; padding: 4px 8px; font-family: var(--mono); }
+.sep { width: 1px; height: 20px; background: var(--line); margin: 0 4px; }
+
+#timeline { padding: 8px 12px 6px; border-bottom: 1px solid var(--line); }
+#timeline .meta { display: flex; justify-content: space-between; color: var(--dim);
+  font-family: var(--mono); font-size: 11px; margin-bottom: 4px; gap: 12px; }
+#timeline .legend span { margin-left: 10px; }
+#timeline .legend i { display: inline-block; width: 8px; height: 8px; border-radius: 2px;
+  margin-right: 4px; vertical-align: 0; }
+#tl { width: 100%; height: 46px; display: block; cursor: crosshair; border-radius: 4px; }
+#tip { position: fixed; pointer-events: none; background: #000d; border: 1px solid var(--line);
+  padding: 4px 8px; border-radius: 4px; font-family: var(--mono); font-size: 11px;
+  display: none; z-index: 10; max-width: 420px; white-space: pre; }
+
+main { flex: 1; display: grid; grid-template-columns: minmax(360px, 1.3fr) minmax(300px, 1fr) minmax(320px, 1fr);
+  min-height: 0; }
+section { border-right: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; }
+section:last-child { border-right: 0; }
+h2 { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--dim);
+  margin: 0; padding: 8px 12px 6px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+h2 .spacer { flex: 1; }
+.scroll { overflow: auto; min-height: 0; }
+.mono { font-family: var(--mono); font-size: 12px; }
+
+#disasm .row { display: grid; grid-template-columns: 18px 86px 1fr; padding: 0 12px 0 4px;
+  white-space: pre; line-height: 20px; }
+#disasm .label { color: var(--accent); padding: 6px 12px 0 22px; line-height: 18px; }
+#disasm .row.cur { background: var(--cur); }
+#disasm .gut { cursor: pointer; text-align: center; color: transparent; }
+#disasm .row:hover .gut { color: #e5534b66; }
+#disasm .row.bp .gut { color: var(--bp); }
+#disasm .addr { color: var(--dim); }
+#disasm .tgt { color: var(--dim); }
+#disasm .tgt a { color: var(--accent); text-decoration: none; cursor: pointer; }
+
+.regs { display: grid; grid-template-columns: repeat(2, 1fr); padding: 0 12px 8px; column-gap: 16px; }
+.reg { display: flex; justify-content: space-between; line-height: 19px; white-space: pre; }
+.reg .n { color: var(--dim); }
+.reg .v.changed { color: var(--changed); }
+.reg .v { cursor: pointer; }
+details summary { cursor: pointer; }
+details > summary { list-style: none; }
+details > summary::-webkit-details-marker { display: none; }
+details > summary h2::before { content: "▸ "; }
+details[open] > summary h2::before { content: "▾ "; }
+
+#memhead { display: flex; gap: 6px; padding: 0 12px 6px; }
+#memhead input { flex: 1; background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
+  padding: 3px 8px; font-family: var(--mono); }
+#memhead button { background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
+  padding: 3px 8px; cursor: pointer; }
+#mem { padding: 0 12px 8px; white-space: pre; line-height: 18px; }
+#mem .a { color: var(--dim); }
+#mem .u { color: #444b55; }
+#mem .ch { color: var(--changed); }
+#mem .asc { color: var(--dim); }
+
+#uart { padding: 0 12px 8px; white-space: pre-wrap; word-break: break-all; flex: 1; color: #b9e6bc; }
+#events { padding: 0 12px 8px; }
+#events div { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 18px;
+  cursor: pointer; }
+#events div:hover { background: var(--panel); }
+#events .c { color: var(--dim); display: inline-block; width: 92px; }
+#events .k { display: inline-block; width: 42px; }
+.k.trap { color: var(--trap); } .k.irq { color: var(--irq); } .k.reset { color: var(--reset); }
+.k.uart { color: var(--uart); } .k.host { color: var(--host); }
+.empty { color: var(--dim); padding: 0 12px 8px; font-style: italic; }
+.stats { color: var(--dim); padding: 0 12px 8px; display: flex; gap: 14px; flex-wrap: wrap; }
+.stats b { color: var(--text); font-weight: 500; }
+#err { color: #ff9a92; font-family: var(--mono); font-size: 12px; }
+.split { display: flex; flex-direction: column; min-height: 0; }
+.split > .grow { flex: 1; min-height: 80px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>embsim<small id="title"></small></h1>
+  <span class="pill" id="status">connecting</span>
+  <span class="where" id="where"></span>
+  <span id="err"></span>
+  <div class="controls">
+    <button id="b-reverse" title="Run backward to the previous breakpoint">⏪ Reverse<kbd>R</kbd></button>
+    <button id="b-back" title="Step one instruction backward">◀ Back<kbd>B</kbd></button>
+    <button id="b-step" title="Step one instruction">Step ▶<kbd>S</kbd></button>
+    <button id="b-cont" title="Run until a breakpoint or halt">Continue ⏩<kbd>C</kbd></button>
+    <button id="b-pause" title="Pause" disabled>⏸ Pause<kbd>P</kbd></button>
+    <span class="sep"></span>
+    <input id="goto" placeholder="go to cycle" title="Jump to a cycle (decimal or 0x hex)">
+    <span class="sep"></span>
+    <button id="b-brown" class="danger" title="Cut power now">⚡ Brownout</button>
+  </div>
+</header>
+
+<div id="timeline">
+  <div class="meta">
+    <span id="tl-range"></span>
+    <span class="legend">
+      <span><i style="background:var(--trap)"></i>trap</span>
+      <span><i style="background:var(--irq)"></i>irq</span>
+      <span><i style="background:var(--reset)"></i>reset</span>
+      <span><i style="background:var(--uart)"></i>uart line</span>
+      <span><i style="background:var(--host)"></i>host</span>
+    </span>
+  </div>
+  <canvas id="tl"></canvas>
+</div>
+<div id="tip"></div>
+
+<main>
+  <section>
+    <h2>Disassembly <span class="spacer"></span><span id="bpcount" style="text-transform:none"></span></h2>
+    <div class="scroll mono" id="disasm"></div>
+  </section>
+  <section>
+    <div class="scroll">
+      <h2>Registers</h2>
+      <div class="regs mono" id="xregs"></div>
+      <h2>CSRs</h2>
+      <div class="regs mono" id="csrs"></div>
+      <details id="fpbox">
+        <summary><h2>Floating point <span id="fpstate" style="text-transform:none"></span></h2></summary>
+        <div class="regs mono" id="fregs" style="grid-template-columns: 1fr"></div>
+      </details>
+      <h2>Counters</h2>
+      <div class="stats mono" id="stats"></div>
+    </div>
+  </section>
+  <section class="split">
+    <h2>Memory</h2>
+    <div id="memhead">
+      <input id="memaddr" value="0x20000000" spellcheck="false" title="Address, register name (sp, a0…) or symbol">
+      <button id="mem-prev" title="Previous 256 bytes">−</button>
+      <button id="mem-next" title="Next 256 bytes">+</button>
+    </div>
+    <div class="scroll mono" id="mem" style="max-height: 40%"></div>
+    <h2>UART0</h2>
+    <div class="scroll mono grow" id="uart"></div>
+    <h2>Events <span class="spacer"></span><span id="evcount" style="text-transform:none"></span></h2>
+    <div class="scroll mono grow" id="events"></div>
+  </section>
+</main>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const hex = (v, w = 8) => (v >>> 0).toString(16).padStart(w, "0");
+const fmtCycle = (c) => Number(c).toLocaleString("en-US");
+let S = null;            // last state
+let prevRegs = null;     // registers before the last action
+let prevMem = null;
+let memBase = 0x20000000;
+let running = false;
+let busy = false;
+let symbols = [];
+let drag = null;         // timeline drag preview cycle
+let view = null;         // timeline zoom {lo, hi} or null for everything
+
+async function api(method, path) {
+  const r = await fetch(path, { method, headers: { "X-Embsim": "1" } });
+  const body = await r.json();
+  if (!r.ok) throw new Error(body.error || r.statusText);
+  return body;
+}
+
+async function act(path) {
+  if (busy) return;
+  busy = true;
+  $("err").textContent = "";
+  try {
+    prevRegs = S ? S.regs.slice() : null;
+    render(await api("POST", path));
+  } catch (e) {
+    $("err").textContent = e.message;
+  } finally {
+    busy = false;
+  }
+}
+
+async function runLoop() {
+  running = true;
+  updateButtons();
+  prevRegs = S ? S.regs.slice() : null;
+  try {
+    while (running) {
+      const s = await api("POST", "/api/continue?ms=150");
+      render(s, true);
+      if (s.stop !== "paused") break;
+    }
+  } catch (e) {
+    $("err").textContent = e.message;
+  }
+  running = false;
+  updateButtons();
+  if (S) render(S);
+}
+
+function updateButtons() {
+  for (const id of ["b-reverse", "b-back", "b-step", "b-cont", "b-brown"]) $(id).disabled = running;
+  $("b-pause").disabled = !running;
+  $("status").className = "pill " + (running ? "running" : (S ? S.status : ""));
+  $("status").textContent = running ? "running" : (S ? S.status : "…");
+}
+
+function symAt(addr) {
+  let lo = 0, hi = symbols.length;
+  while (lo < hi) { const m = (lo + hi) >> 1; if (symbols[m].start <= addr) lo = m + 1; else hi = m; }
+  const s = symbols[lo - 1];
+  return s && addr < s.end ? s : null;
+}
+
+function render(s, live) {
+  S = s;
+  document.title = `embsim · ${s.title}`;
+  $("title").textContent = s.title;
+  updateButtons();
+  const stopNote = s.stop && !["step", "paused", "attached"].includes(s.stop) ? ` · ${s.stop}` : "";
+  $("where").innerHTML = `cycle <b>${fmtCycle(s.cycle)}</b> · pc <b>${hex(s.pc)}</b>` +
+    (s.where ? ` <b>${esc(s.where)}</b>` : "") + esc(stopNote);
+  renderDisasm(s);
+  renderRegs(s);
+  renderTimeline();
+  renderUart(s);
+  if (!live) { renderEvents(s); loadMem(); }
+  else renderEvents(s);
+}
+
+function esc(t) {
+  return String(t).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+}
+
+function renderDisasm(s) {
+  const out = [];
+  for (const d of s.disasm) {
+    if (d.label) out.push(`<div class="label">&lt;${esc(d.label)}&gt;:</div>`);
+    const tgt = d.target != null
+      ? `  <span class="tgt">→ <a data-goto="${d.target}">${d.target_sym ? esc(d.target_sym) : hex(d.target)}</a></span>` : "";
+    out.push(`<div class="row${d.cur ? " cur" : ""}${d.bp ? " bp" : ""}" data-addr="${d.addr}">` +
+      `<span class="gut" title="Toggle breakpoint">●</span><span class="addr">${hex(d.addr)}</span>` +
+      `<span>${esc(d.text)}${tgt}</span></div>`);
+  }
+  $("disasm").innerHTML = out.join("") || `<div class="empty">No code at pc</div>`;
+  $("bpcount").textContent = s.breakpoints.length ? `${s.breakpoints.length} breakpoint(s)` : "";
+  const cur = $("disasm").querySelector(".cur");
+  if (cur) cur.scrollIntoView({ block: "center" });
+}
+
+function regCell(name, v, changed, title) {
+  return `<div class="reg"><span class="n">${esc(name)}</span><span class="v${changed ? " changed" : ""}"` +
+    ` data-mem="${v >>> 0}" title="${esc(title || "Show in memory")}">${hex(v)}</span></div>`;
+}
+
+function renderRegs(s) {
+  const x = [];
+  for (let i = 0; i < 32; i++) {
+    const ch = prevRegs && prevRegs[i] !== s.regs[i];
+    x.push(regCell(`x${i} ${s.reg_names[i]}`, s.regs[i], ch));
+  }
+  x.push(regCell("pc", s.pc, false));
+  $("xregs").innerHTML = x.join("");
+  $("csrs").innerHTML = s.csrs.map(([n, v]) => regCell(n, v, false)).join("");
+  $("fpstate").textContent = s.fpu ? "(enabled)" : "(off: mstatus.FS = 0)";
+  $("fregs").innerHTML = s.fregs.map((v, i) => {
+    const bits = BigInt("0x" + v);
+    const boxed = (bits >> 32n) === 0xffffffffn;
+    const buf = new DataView(new ArrayBuffer(8));
+    let shown;
+    if (boxed) { buf.setUint32(0, Number(bits & 0xffffffffn)); shown = buf.getFloat32(0).toPrecision(7) + "f"; }
+    else { buf.setBigUint64(0, bits); shown = String(buf.getFloat64(0)); }
+    return `<div class="reg"><span class="n">f${i} ${s.freg_names[i]}</span>` +
+      `<span title="${shown}">${v} <span class="n">${esc(shown)}</span></span></div>`;
+  }).join("");
+  const st = s.stats;
+  $("stats").innerHTML = [["steps", s.steps], ["retired", st.retired], ["traps", st.traps],
+    ["irqs", st.irqs], ["resets", st.resets], ["sleep cycles", st.sleep_cycles]]
+    .map(([k, v]) => `<span>${k} <b>${fmtCycle(v)}</b></span>`).join("");
+}
+
+function renderUart(s) {
+  const el = $("uart");
+  const atEnd = el.scrollTop + el.clientHeight >= el.scrollHeight - 4;
+  el.textContent = s.uart || "";
+  if (!s.uart) el.innerHTML = `<span class="empty" style="padding:0">No output yet</span>`;
+  if (atEnd) el.scrollTop = el.scrollHeight;
+}
+
+function renderEvents(s) {
+  const ev = s.timeline.events.filter((e) => e.kind !== "irq" || s.timeline.events.length < 400);
+  ev.sort((a, b) => a.cycle - b.cycle);
+  const shown = ev.slice(-300);
+  $("evcount").textContent = `${s.timeline.events.length} total`;
+  $("events").innerHTML = shown.map((e) =>
+    `<div data-cycle="${e.cycle}" style="${e.cycle > s.cycle ? "opacity:.45" : ""}" title="Jump here">` +
+    `<span class="c">${fmtCycle(e.cycle)}</span><span class="k ${e.kind}">${e.kind}</span>${esc(e.text)}</div>`
+  ).join("") || `<div class="empty" style="padding:0">Nothing yet</div>`;
+  // Keep the latest event at or before the cursor in view.
+  const past = [...$("events").querySelectorAll("[data-cycle]")].filter((d) => Number(d.dataset.cycle) <= s.cycle);
+  const last = past[past.length - 1];
+  if (last) { last.style.background = "var(--cur)"; last.scrollIntoView({ block: "nearest" }); }
+}
+
+// ---------------------------------------------------------------- memory
+function resolveAddr(t) {
+  t = t.trim();
+  if (!t) return null;
+  if (/^(0x)?[0-9a-f]+$/i.test(t) && (t.startsWith("0x") || /[a-f]/i.test(t) || t.length >= 6)) return parseInt(t.replace(/^0x/i, ""), 16);
+  if (/^\d+$/.test(t)) return parseInt(t, 10);
+  if (S) {
+    const i = S.reg_names.indexOf(t);
+    if (i >= 0) return S.regs[i] >>> 0;
+    if (t === "pc") return S.pc;
+  }
+  const sym = symbols.find((s) => s.name === t);
+  return sym ? sym.start : null;
+}
+
+async function loadMem() {
+  const base = memBase >>> 0;
+  try {
+    const m = await api("GET", `/api/mem?addr=${base}&len=256`);
+    const lines = [];
+    for (let row = 0; row < 16; row++) {
+      const a = base + row * 16;
+      let h = "", asc = "";
+      for (let i = 0; i < 16; i++) {
+        const b = m.bytes[row * 16 + i];
+        const old = prevMem && prevMem.base === base ? prevMem.bytes[row * 16 + i] : b;
+        if (b == null) { h += `<span class="u">··</span> `; asc += " "; continue; }
+        const t = hex(b, 2);
+        h += (old !== b ? `<span class="ch">${t}</span>` : t) + (i === 7 ? "  " : " ");
+        asc += b >= 32 && b < 127 ? String.fromCharCode(b) : ".";
+      }
+      lines.push(`<span class="a">${hex(a)}</span>  ${h} <span class="asc">${esc(asc)}</span>`);
+    }
+    $("mem").innerHTML = lines.join("\n");
+    prevMem = { base, bytes: m.bytes };
+  } catch (e) {
+    $("mem").textContent = e.message;
+  }
+}
+
+// ---------------------------------------------------------------- timeline
+const COLORS = {};
+for (const k of ["trap", "irq", "reset", "uart", "host"])
+  COLORS[k] = getComputedStyle(document.documentElement).getPropertyValue("--" + k).trim();
+
+function tlRange() {
+  const t = S.timeline;
+  const lo = view ? view.lo : 0;
+  const hi = view ? view.hi : Math.max(t.end, S.cycle, 1);
+  return [lo, Math.max(hi, lo + 1)];
+}
+
+function renderTimeline() {
+  if (!S) return;
+  const cv = $("tl");
+  const dpr = window.devicePixelRatio || 1;
+  const W = cv.clientWidth, H = cv.clientHeight;
+  if (cv.width !== W * dpr || cv.height !== H * dpr) { cv.width = W * dpr; cv.height = H * dpr; }
+  const g = cv.getContext("2d");
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, W, H);
+  const t = S.timeline;
+  const [lo, hi] = tlRange();
+  const X = (c) => ((c - lo) / (hi - lo)) * (W - 2) + 1;
+  g.fillStyle = "#161a20"; g.fillRect(0, 0, W, H);
+  // Rewindable span (history kept in the snapshot ring).
+  g.fillStyle = "#1d2836";
+  g.fillRect(X(t.start), 0, Math.max(1, X(t.end) - X(t.start)), H);
+  // Snapshot ticks.
+  g.fillStyle = "#3a4656";
+  for (const c of t.snapshots) g.fillRect(Math.round(X(c)), H - 5, 1, 5);
+  // Events in lanes.
+  const lane = { irq: 6, uart: 16, trap: 26, reset: 26, host: 26 };
+  for (const e of t.events) {
+    if (e.cycle < lo || e.cycle > hi) continue;
+    g.fillStyle = COLORS[e.kind] || "#888";
+    const x = Math.round(X(e.cycle));
+    const big = e.kind === "trap" || e.kind === "reset" || e.kind === "host";
+    g.fillRect(x - (big ? 1 : 0), lane[e.kind] || 6, big ? 3 : 1, big ? 12 : 8);
+  }
+  // Cursor.
+  const cx = X(S.cycle);
+  g.fillStyle = "#5aa9ff"; g.fillRect(Math.round(cx) - 1, 0, 2, H);
+  if (drag != null) { g.fillStyle = "#ffffff88"; g.fillRect(Math.round(X(drag)), 0, 1, H); }
+  $("tl-range").textContent =
+    `${fmtCycle(lo)} … ${fmtCycle(hi)} cycles · rewindable from ${fmtCycle(t.start)}` +
+    (view ? " · zoomed (double-click to reset)" : " · scroll to zoom");
+}
+
+function cycleAt(ev) {
+  const r = $("tl").getBoundingClientRect();
+  const [lo, hi] = tlRange();
+  const f = Math.min(1, Math.max(0, (ev.clientX - r.left) / r.width));
+  return Math.round(lo + f * (hi - lo));
+}
+
+function nearestEvent(c, ev) {
+  const r = $("tl").getBoundingClientRect();
+  const [lo, hi] = tlRange();
+  const tol = ((hi - lo) / r.width) * 4;
+  let best = null;
+  for (const e of S.timeline.events) {
+    const d = Math.abs(e.cycle - c);
+    if (d <= tol && (!best || d < Math.abs(best.cycle - c) ||
+        (d === Math.abs(best.cycle - c) && best.kind === "irq"))) best = e;
+  }
+  return best;
+}
+
+$("tl").addEventListener("pointerdown", (ev) => {
+  if (!S || running) return;
+  $("tl").setPointerCapture(ev.pointerId);
+  drag = cycleAt(ev); renderTimeline();
+});
+$("tl").addEventListener("pointermove", (ev) => {
+  if (!S) return;
+  const c = cycleAt(ev);
+  if (drag != null) { drag = c; renderTimeline(); }
+  const e = nearestEvent(c, ev);
+  const tip = $("tip");
+  tip.style.display = "block";
+  tip.style.left = Math.min(ev.clientX + 12, window.innerWidth - 300) + "px";
+  tip.style.top = ev.clientY + 16 + "px";
+  tip.textContent = `cycle ${fmtCycle(e ? e.cycle : c)}` + (e ? `\n${e.kind}: ${e.text}` : "");
+});
+$("tl").addEventListener("pointerleave", () => { $("tip").style.display = "none"; });
+$("tl").addEventListener("pointerup", (ev) => {
+  if (drag == null) return;
+  const c = cycleAt(ev);
+  const e = nearestEvent(c, ev);
+  drag = null;
+  act(`/api/seek?cycle=${e ? e.cycle : c}`);
+});
+$("tl").addEventListener("wheel", (ev) => {
+  if (!S) return;
+  ev.preventDefault();
+  const [lo, hi] = tlRange();
+  const c = cycleAt(ev);
+  const k = ev.deltaY > 0 ? 1.25 : 0.8;
+  let nlo = Math.max(0, c - (c - lo) * k), nhi = c + (hi - c) * k;
+  const full = Math.max(S.timeline.end, S.cycle, 1);
+  if (nhi - nlo >= full) { view = null; } else { view = { lo: nlo, hi: Math.min(nhi, full) }; }
+  renderTimeline();
+}, { passive: false });
+$("tl").addEventListener("dblclick", () => { view = null; renderTimeline(); });
+
+// ---------------------------------------------------------------- wiring
+$("b-step").onclick = () => act("/api/step");
+$("b-back").onclick = () => act("/api/back");
+$("b-reverse").onclick = () => act("/api/reverse");
+$("b-cont").onclick = () => { if (!running && !busy) runLoop(); };
+$("b-pause").onclick = () => { running = false; };
+$("b-brown").onclick = () => act("/api/brownout");
+$("goto").addEventListener("keydown", (ev) => {
+  if (ev.key !== "Enter") return;
+  const v = ev.target.value.trim().replace(/[,_ ]/g, "");
+  if (v) act(`/api/seek?cycle=${encodeURIComponent(v)}`);
+});
+$("disasm").addEventListener("click", (ev) => {
+  const a = ev.target.closest("a[data-goto]");
+  if (a) { memBase = Number(a.dataset.goto) & ~15; $("memaddr").value = "0x" + hex(memBase); loadMem(); return; }
+  const g = ev.target.closest(".gut");
+  if (!g) return;
+  const row = g.closest(".row");
+  act(`/api/break?addr=${row.dataset.addr}&set=${row.classList.contains("bp") ? 0 : 1}`);
+});
+document.body.addEventListener("click", (ev) => {
+  const v = ev.target.closest(".v[data-mem]");
+  if (!v) return;
+  memBase = Number(v.dataset.mem) & ~15;
+  $("memaddr").value = "0x" + hex(memBase);
+  loadMem();
+});
+$("events").addEventListener("click", (ev) => {
+  const d = ev.target.closest("[data-cycle]");
+  if (d && !running) act(`/api/seek?cycle=${d.dataset.cycle}`);
+});
+$("memaddr").addEventListener("keydown", (ev) => {
+  if (ev.key !== "Enter") return;
+  const a = resolveAddr(ev.target.value);
+  if (a == null) { $("err").textContent = `unknown address ${ev.target.value}`; return; }
+  memBase = a & ~15; loadMem();
+});
+$("mem-prev").onclick = () => { memBase = (memBase - 256) >>> 0; $("memaddr").value = "0x" + hex(memBase); loadMem(); };
+$("mem-next").onclick = () => { memBase = (memBase + 256) >>> 0; $("memaddr").value = "0x" + hex(memBase); loadMem(); };
+document.addEventListener("keydown", (ev) => {
+  if (ev.target.tagName === "INPUT" || ev.metaKey || ev.ctrlKey || ev.altKey) return;
+  const k = ev.key.toLowerCase();
+  if (k === "p" || (k === "escape" && running)) { running = false; return; }
+  if (running) return;
+  if (k === "s") act("/api/step");
+  else if (k === "b") act("/api/back");
+  else if (k === "c") runLoop();
+  else if (k === "r") act("/api/reverse");
+  else return;
+  ev.preventDefault();
+});
+window.addEventListener("resize", renderTimeline);
+
+(async () => {
+  try {
+    symbols = (await api("GET", "/api/symbols")).sort((a, b) => a.start - b.start);
+    const s = await api("GET", "/api/state");
+    // Start the memory view at the stack.
+    // (sp is still 0 at power-on: fall back to the start of SRAM.)
+    memBase = ((s.regs[2] >>> 0) || 0x20000000) & ~15;
+    $("memaddr").value = "0x" + hex(memBase);
+    render(s);
+  } catch (e) {
+    $("err").textContent = e.message;
+  }
+})();
+</script>
+</body>
+</html>

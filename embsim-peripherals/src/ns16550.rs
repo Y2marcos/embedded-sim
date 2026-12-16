@@ -345,6 +345,10 @@ impl BusDevice for Ns16550 {
         s.shifting = None;
     }
 
+    fn history_diverged(&mut self) {
+        self.high_water = self.s.emitted;
+    }
+
     fn as_any_mut(&mut self) -> Option<&mut dyn Any> {
         Some(self)
     }

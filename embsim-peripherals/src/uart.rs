@@ -377,6 +377,10 @@ impl BusDevice for Uart {
         Some(self)
     }
 
+    fn history_diverged(&mut self) {
+        self.high_water = self.emitted;
+    }
+
     fn save_state(&self) -> Option<Box<dyn Any>> {
         Some(Box::new(UartState {
             ctrl: self.ctrl,
