@@ -20,6 +20,8 @@ thiserror = { version = "2", default-features = false }
 object = { version = "0.41", default-features = false, features = ["read_core", "elf", "std"] }
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
+rustc_apfloat = "0.2"
+libm = { version = "0.2", default-features = false }
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 
 [workspace.lints.rust]

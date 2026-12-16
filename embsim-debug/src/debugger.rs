@@ -8,8 +8,8 @@
 //! the replayed timeline matches the one the user saw.
 
 use crate::rsp::{hex, unhex};
-use embsim_core::decode::reg_name;
 use embsim_core::decode::DecodedOp;
+use embsim_core::decode::{freg_name, reg_name};
 use embsim_core::machine::MachineStats;
 use embsim_core::{Cpu, Machine, SnapshotRing, StepOutcome};
 use std::collections::BTreeSet;
@@ -138,6 +138,13 @@ pub enum Intervention {
         /// Value.
         value: u32,
     },
+    /// Floating-point register write (raw 64-bit contents).
+    FReg {
+        /// Register `f{index}` (GDB number `33 + index`).
+        index: u8,
+        /// Value.
+        value: u64,
+    },
 }
 
 /// Output of [`Debugger::handle`].
@@ -186,8 +193,13 @@ fn apply(m: &mut Machine, iv: &Intervention) {
         Intervention::Reg { index, value } => {
             set_reg(m, *index, *value);
         }
+        Intervention::FReg { index, value } => m.cpu.set_freg(*index, *value),
     }
 }
+
+/// GDB numbers of the floating-point registers `f0..f31`.
+const FREG_FIRST: u32 = 33;
+const FREG_LAST: u32 = 64;
 
 fn apply_at(ivs: &[(u64, Intervention)], m: &mut Machine) {
     let now = m.steps();
@@ -228,7 +240,8 @@ fn le32_hex(v: u32) -> String {
     hex(&v.to_le_bytes())
 }
 
-/// Target description for GDB (RV32 integer registers + pc).
+/// Target description for GDB (RV32 integer registers, pc, and the F/D
+/// registers with `fflags`/`frm`/`fcsr`).
 pub fn target_xml() -> String {
     let mut x = String::from(
         "<?xml version=\"1.0\"?><!DOCTYPE target SYSTEM \"gdb-target.dtd\">\
@@ -247,9 +260,25 @@ pub fn target_xml() -> String {
             reg_name(i)
         );
     }
-    x.push_str(
-        "<reg name=\"pc\" bitsize=\"32\" type=\"code_ptr\" regnum=\"32\"/></feature></target>",
-    );
+    x.push_str("<reg name=\"pc\" bitsize=\"32\" type=\"code_ptr\" regnum=\"32\"/></feature>");
+    x.push_str("<feature name=\"org.gnu.gdb.riscv.fpu\">");
+    for i in 0..32u8 {
+        let _ = write!(
+            x,
+            "<reg name=\"{}\" bitsize=\"64\" type=\"ieee_double\" regnum=\"{}\"/>",
+            freg_name(i),
+            FREG_FIRST + u32::from(i)
+        );
+    }
+    // fflags, frm and fcsr use the CSR numbering (65 + CSR address).
+    for (name, csr) in [("fflags", 1), ("frm", 2), ("fcsr", 3)] {
+        let _ = write!(
+            x,
+            "<reg name=\"{name}\" bitsize=\"32\" type=\"int\" regnum=\"{}\"/>",
+            65 + csr
+        );
+    }
+    x.push_str("</feature></target>");
     x
 }
 
@@ -660,14 +689,30 @@ impl Debugger {
                 }
                 _ => Response::one("E01"),
             },
-            b'p' => match parse_hex(rest).and_then(|n| reg_value(&self.machine, n)) {
-                Some(v) => Response::one(le32_hex(v)),
-                None => Response::one("E01"),
+            b'p' => match parse_hex(rest) {
+                Some(n @ FREG_FIRST..=FREG_LAST) => Response::one(hex(&self.machine.cpu.fregs()
+                    [(n - FREG_FIRST) as usize]
+                    .to_le_bytes())),
+                n => match n.and_then(|n| reg_value(&self.machine, n)) {
+                    Some(v) => Response::one(le32_hex(v)),
+                    None => Response::one("E01"),
+                },
             },
             b'P' => {
                 let mut it = rest.splitn(2, |&b| b == b'=');
                 let n = it.next().and_then(parse_hex);
-                let v = it.next().and_then(unhex).filter(|b| b.len() == 4);
+                let bytes = it.next().and_then(unhex);
+                if let (Some(n @ FREG_FIRST..=FREG_LAST), Some(b)) = (n, &bytes) {
+                    let Ok(b8) = <[u8; 8]>::try_from(b.as_slice()) else {
+                        return Response::one("E01");
+                    };
+                    self.intervene(Intervention::FReg {
+                        index: (n - FREG_FIRST) as u8,
+                        value: u64::from_le_bytes(b8),
+                    });
+                    return Response::one("OK");
+                }
+                let v = bytes.filter(|b| b.len() == 4);
                 match (n, v) {
                     (Some(n), Some(b)) if reg_value(&self.machine, n).is_some() => {
                         let v = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);

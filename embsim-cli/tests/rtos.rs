@@ -141,7 +141,7 @@ fn counter_csrs() {
     assert_eq!(m.cpu.reg(A3), 3, "instret counts retired instructions");
     assert_eq!(m.cpu.reg(14), 0, "mhpmcounter3 reads zero");
     assert_eq!(m.cpu.reg(15), 0, "mcountinhibit reads zero");
-    assert_eq!(m.cpu.reg(16), 0x4000_1105, "misa = RV32IMAC");
+    assert_eq!(m.cpu.reg(16), 0x4000_112D, "misa = RV32IMAFDC");
 
     // Without a time source, rdtime traps so firmware can emulate it.
     let mut m = board();

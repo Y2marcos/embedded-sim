@@ -1,10 +1,13 @@
-//! The RV32IMC hart: register file, fetch/decode/execute and trap entry.
+//! The RV32IMAFDC hart: register files, fetch/decode/execute and trap entry.
 
 use crate::bus::{AccessWidth, BusFault, SystemBus};
 use crate::csr::addr as csr_addr;
-use crate::csr::{Csrs, MIP_MEIP, MIP_MSIP, MIP_MTIP, MSTATUS_MIE, MSTATUS_MPIE};
+use crate::csr::{
+    Csrs, MIP_MEIP, MIP_MSIP, MIP_MTIP, MSTATUS_FS, MSTATUS_FS_DIRTY, MSTATUS_MIE, MSTATUS_MPIE,
+};
 use crate::dcache::{CachedOp, DecodeCache};
-use crate::decode::{self, AluOp, BranchCond, CsrOp, DecodedOp, LoadKind, Reg};
+use crate::decode::{self, AluOp, BranchCond, CsrOp, DecodedOp, FpOp, LoadKind, Reg};
+use crate::fpu::{self, FpResult, Operands};
 use crate::trap::{interrupt, Exception};
 
 /// Cycle costs of the simple in-order timing model.
@@ -28,6 +31,14 @@ pub mod timing {
     pub const STALL: u64 = 1;
     /// Atomic read-modify-write (`amo*.w`).
     pub const AMO: u64 = 4;
+    /// Floating-point add, multiply, fused multiply-add, conversions.
+    pub const FPU: u64 = 3;
+    /// Floating-point divide.
+    pub const FDIV: u64 = 20;
+    /// Floating-point square root.
+    pub const FSQRT: u64 = 24;
+    /// `fld` / `fsd` (two bus words).
+    pub const FMEMORY_D: u64 = 3;
 }
 
 /// What happened during one [`Cpu::step`].
@@ -69,6 +80,7 @@ impl From<Exception> for Fault {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CpuState {
     regs: [u32; 32],
+    fregs: [u64; 32],
     pc: u32,
     csrs: Csrs,
     reset_pc: u32,
@@ -76,9 +88,11 @@ pub struct CpuState {
     reservation: Option<u32>,
 }
 
-/// An RV32IMC machine-mode-only hart.
+/// An RV32IMAFDC machine-mode-only hart.
 pub struct Cpu {
     regs: [u32; 32],
+    /// Floating-point registers (single-precision values are NaN-boxed).
+    fregs: [u64; 32],
     /// Program counter.
     pub pc: u32,
     /// Control and status registers.
@@ -98,6 +112,7 @@ impl Cpu {
     pub fn new(reset_pc: u32) -> Self {
         Self {
             regs: [0; 32],
+            fregs: [0; 32],
             pc: reset_pc,
             csrs: Csrs::default(),
             reset_pc,
@@ -112,6 +127,7 @@ impl Cpu {
     pub fn save_state(&self) -> CpuState {
         CpuState {
             regs: self.regs,
+            fregs: self.fregs,
             pc: self.pc,
             csrs: self.csrs.clone(),
             reset_pc: self.reset_pc,
@@ -123,6 +139,7 @@ impl Cpu {
     /// Restore architectural state (and drop the decode cache).
     pub fn restore_state(&mut self, s: &CpuState) {
         self.regs = s.regs;
+        self.fregs = s.fregs;
         self.pc = s.pc;
         self.csrs = s.csrs.clone();
         self.reset_pc = s.reset_pc;
@@ -158,6 +175,17 @@ impl Cpu {
     /// All 32 general-purpose registers.
     pub fn regs(&self) -> &[u32; 32] {
         &self.regs
+    }
+
+    /// All 32 floating-point registers (raw 64-bit contents; single-precision
+    /// values are NaN-boxed).
+    pub fn fregs(&self) -> &[u64; 32] {
+        &self.fregs
+    }
+
+    /// Write floating-point register `f{i}` (raw 64-bit contents).
+    pub fn set_freg(&mut self, i: Reg, v: u64) {
+        self.fregs[usize::from(i & 31)] = v;
     }
 
     /// Virtual cycles consumed so far.
@@ -201,6 +229,7 @@ impl Cpu {
     pub fn reset(&mut self) {
         self.reservation = None;
         self.regs = [0; 32];
+        self.fregs = [0; 32];
         self.csrs = Csrs::default();
         self.pc = self.reset_pc;
         self.dcache.flush();
@@ -445,6 +474,10 @@ impl Cpu {
                 };
                 let operand = if imm { u32::from(src) } else { self.reg(src) };
                 let writes = cop == CsrOp::ReadWrite || src != 0;
+                let fp_csr = matches!(csr, csr_addr::FFLAGS | csr_addr::FRM | csr_addr::FCSR);
+                if fp_csr && !self.csrs.fpu_enabled() {
+                    return Err(illegal());
+                }
                 let old = match csr {
                     csr_addr::TIME | csr_addr::TIMEH => {
                         let base = self.time_source.ok_or_else(illegal)?;
@@ -464,6 +497,9 @@ impl Cpu {
                         CsrOp::ReadClear => old & !operand,
                     };
                     self.csrs.write(csr, new).map_err(|_| illegal())?;
+                    if fp_csr {
+                        self.csrs.mstatus |= MSTATUS_FS_DIRTY;
+                    }
                 }
                 self.set_reg(rd, old);
             }
@@ -512,6 +548,130 @@ impl Cpu {
                 self.set_reg(rd, old);
                 cost = timing::AMO;
             }
+            DecodedOp::FLoad {
+                rd,
+                rs1,
+                imm,
+                double,
+            } => {
+                self.fpu_check(bus, pc, len)?;
+                let addr = self.reg(rs1).wrapping_add(imm as u32);
+                let word = |bus: &mut SystemBus, a: u32| {
+                    bus.read(a, AccessWidth::Word).map_err(|e| match e {
+                        BusFault::FlashBusy => Fault::Stall,
+                        BusFault::MisalignedAccess { .. } => {
+                            Fault::Trap(Exception::LoadAddressMisaligned(addr))
+                        }
+                        _ => Fault::Trap(Exception::LoadAccessFault(addr)),
+                    })
+                };
+                let lo = word(bus, addr)?;
+                let v = if double {
+                    let hi = word(bus, addr.wrapping_add(4))?;
+                    u64::from(lo) | u64::from(hi) << 32
+                } else {
+                    fpu::nan_box(lo)
+                };
+                self.set_freg(rd, v);
+                self.csrs.mstatus |= MSTATUS_FS_DIRTY;
+                cost = if double {
+                    timing::FMEMORY_D
+                } else {
+                    timing::MEMORY
+                };
+            }
+            DecodedOp::FStore {
+                rs1,
+                rs2,
+                imm,
+                double,
+            } => {
+                self.fpu_check(bus, pc, len)?;
+                let addr = self.reg(rs1).wrapping_add(imm as u32);
+                let v = self.fregs[usize::from(rs2 & 31)];
+                let fault = |e| match e {
+                    BusFault::FlashBusy => Fault::Stall,
+                    BusFault::MisalignedAccess { .. } => {
+                        Fault::Trap(Exception::StoreAddressMisaligned(addr))
+                    }
+                    _ => Fault::Trap(Exception::StoreAccessFault(addr)),
+                };
+                if double {
+                    // Check both halves first so a fault leaves memory untouched.
+                    let hi_addr = addr.wrapping_add(4);
+                    if bus.is_stalled(addr) || bus.is_stalled(hi_addr) {
+                        return Err(Fault::Stall);
+                    }
+                    if addr & 3 != 0 {
+                        return Err(Exception::StoreAddressMisaligned(addr).into());
+                    }
+                    if !bus.is_mapped(addr, 8) {
+                        return Err(Exception::StoreAccessFault(addr).into());
+                    }
+                    bus.write(addr, AccessWidth::Word, v as u32)
+                        .map_err(fault)?;
+                    bus.write(hi_addr, AccessWidth::Word, (v >> 32) as u32)
+                        .map_err(fault)?;
+                    cost = timing::FMEMORY_D;
+                } else {
+                    bus.write(addr, AccessWidth::Word, v as u32)
+                        .map_err(fault)?;
+                    cost = timing::MEMORY;
+                }
+            }
+            DecodedOp::Fp {
+                op,
+                rd,
+                rs1,
+                rs2,
+                rs3,
+                rm,
+                double,
+            } => {
+                self.fpu_check(bus, pc, len)?;
+                let rm = if rm == 7 {
+                    (self.csrs.fcsr >> 5) & 0b111
+                } else {
+                    u32::from(rm)
+                };
+                let round = match fpu::rounding(rm) {
+                    Some(r) => r,
+                    None if op.uses_rm() => {
+                        return Err(Exception::IllegalInstruction(raw_at(bus, pc, len)).into())
+                    }
+                    None => rustc_apfloat::Round::NearestTiesToEven,
+                };
+                let f = |r: Reg| self.fregs[usize::from(r & 31)];
+                let a = if op.int_source() {
+                    u64::from(self.reg(rs1))
+                } else {
+                    f(rs1)
+                };
+                let (res, flags) = fpu::execute(
+                    op,
+                    double,
+                    round,
+                    Operands {
+                        a,
+                        b: f(rs2),
+                        c: f(rs3),
+                    },
+                );
+                match res {
+                    FpResult::Float(v) => self.set_freg(rd, v),
+                    FpResult::Int(v) => self.set_reg(rd, v),
+                }
+                self.csrs.fcsr |= flags;
+                self.csrs.mstatus |= MSTATUS_FS_DIRTY;
+                cost = match op {
+                    FpOp::Div => timing::FDIV,
+                    FpOp::Sqrt => timing::FSQRT,
+                    FpOp::SgnJ | FpOp::SgnJN | FpOp::SgnJX | FpOp::MvToX | FpOp::MvFromX => {
+                        timing::BASE
+                    }
+                    _ => timing::FPU,
+                };
+            }
             // Memory is sequentially consistent and the decode cache is kept
             // coherent by the bus write log, so both fences are no-ops.
             DecodedOp::Fence | DecodedOp::FenceI => {}
@@ -534,6 +694,30 @@ impl Cpu {
         self.idle(cost);
         Ok(outcome)
     }
+}
+
+impl Cpu {
+    /// F/D instructions are illegal while `mstatus.FS` is Off.
+    #[inline]
+    fn fpu_check(&self, bus: &mut SystemBus, pc: u32, len: u8) -> Result<(), Fault> {
+        if self.csrs.mstatus & MSTATUS_FS == 0 {
+            return Err(Exception::IllegalInstruction(raw_at(bus, pc, len)).into());
+        }
+        Ok(())
+    }
+}
+
+/// The instruction bits at `pc` (for `mtval` on illegal instructions), or 0
+/// if they cannot be peeked.
+fn raw_at(bus: &mut SystemBus, pc: u32, len: u8) -> u32 {
+    let mut v = 0u32;
+    for i in 0..u32::from(len) {
+        match bus.peek(pc.wrapping_add(i)) {
+            Some(b) => v |= u32::from(b) << (8 * i),
+            None => return 0,
+        }
+    }
+    v
 }
 
 /// Map a bus fault on the store side of an atomic to its exception

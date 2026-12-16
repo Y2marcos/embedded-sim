@@ -3,6 +3,9 @@
 /// CSR addresses implemented by this hart.
 pub mod addr {
     #![allow(missing_docs)]
+    pub const FFLAGS: u16 = 0x001;
+    pub const FRM: u16 = 0x002;
+    pub const FCSR: u16 = 0x003;
     pub const MSTATUS: u16 = 0x300;
     pub const MISA: u16 = 0x301;
     pub const MIE: u16 = 0x304;
@@ -37,7 +40,15 @@ pub const MSTATUS_MIE: u32 = 1 << 3;
 pub const MSTATUS_MPIE: u32 = 1 << 7;
 /// `mstatus.MPP` (always M = 0b11 on this M-only hart).
 pub const MSTATUS_MPP: u32 = 0b11 << 11;
-const MSTATUS_WRITABLE: u32 = MSTATUS_MIE | MSTATUS_MPIE;
+/// `mstatus.FS`: floating-point unit state (0 = Off, 1 = Initial,
+/// 2 = Clean, 3 = Dirty). While Off, every F/D instruction and the
+/// `fflags`/`frm`/`fcsr` CSRs raise an illegal-instruction exception.
+pub const MSTATUS_FS: u32 = 0b11 << 13;
+/// `mstatus.FS` = Dirty.
+pub const MSTATUS_FS_DIRTY: u32 = 0b11 << 13;
+/// `mstatus.SD`: read-only summary, set while `FS` is Dirty.
+pub const MSTATUS_SD: u32 = 1 << 31;
+const MSTATUS_WRITABLE: u32 = MSTATUS_MIE | MSTATUS_MPIE | MSTATUS_FS;
 
 /// `mie`/`mip` bit for machine software interrupts.
 pub const MIP_MSIP: u32 = 1 << 3;
@@ -47,8 +58,9 @@ pub const MIP_MTIP: u32 = 1 << 7;
 pub const MIP_MEIP: u32 = 1 << 11;
 const MIE_WRITABLE: u32 = MIP_MSIP | MIP_MTIP | MIP_MEIP;
 
-/// `misa` for RV32IMAC: MXL=1, extensions A, C, I, M.
-pub const MISA_RV32IMAC: u32 = (1 << 30) | (1 << 8) | (1 << 12) | (1 << 2) | 1;
+/// `misa` for RV32IMAFDC: MXL=1, extensions A, C, D, F, I, M.
+pub const MISA_RV32IMAFDC: u32 =
+    (1 << 30) | (1 << 8) | (1 << 12) | (1 << 2) | (1 << 3) | (1 << 5) | 1;
 
 /// `mhpmcounter3..31`, `hpmcounter3..31` (and high halves) and
 /// `mhpmevent3..31`: implemented as read-only zero / WARL zero.
@@ -80,6 +92,8 @@ pub struct Csrs {
     pub mcycle: u64,
     /// `minstret`.
     pub minstret: u64,
+    /// `fcsr`: `frm` in bits 7:5, `fflags` (NV DZ OF UF NX) in bits 4:0.
+    pub fcsr: u32,
 }
 
 impl Default for Csrs {
@@ -95,6 +109,7 @@ impl Default for Csrs {
             mscratch: 0,
             mcycle: 0,
             minstret: 0,
+            fcsr: 0,
         }
     }
 }
@@ -108,8 +123,17 @@ impl Csrs {
     pub fn read(&self, csr: u16) -> Result<u32, CsrAccessError> {
         use addr::*;
         Ok(match csr {
-            MSTATUS => self.mstatus,
-            MISA => MISA_RV32IMAC,
+            MSTATUS => {
+                if self.mstatus & MSTATUS_FS == MSTATUS_FS_DIRTY {
+                    self.mstatus | MSTATUS_SD
+                } else {
+                    self.mstatus
+                }
+            }
+            MISA => MISA_RV32IMAFDC,
+            FFLAGS => self.fcsr & 0x1F,
+            FRM => (self.fcsr >> 5) & 0b111,
+            FCSR => self.fcsr & 0xFF,
             MIE => self.mie,
             MTVEC => self.mtvec,
             MSCRATCH => self.mscratch,
@@ -139,6 +163,9 @@ impl Csrs {
         match csr {
             MSTATUS => self.mstatus = (value & MSTATUS_WRITABLE) | MSTATUS_MPP,
             MISA => {} // WARL: fixed
+            FFLAGS => self.fcsr = (self.fcsr & !0x1F) | (value & 0x1F),
+            FRM => self.fcsr = (self.fcsr & 0x1F) | ((value & 0b111) << 5),
+            FCSR => self.fcsr = value & 0xFF,
             MIE => self.mie = value & MIE_WRITABLE,
             // Modes >= 2 are reserved: fall back to direct.
             MTVEC => {
@@ -162,6 +189,12 @@ impl Csrs {
             _ => return Err(CsrAccessError),
         }
         Ok(())
+    }
+
+    /// Whether the FPU is enabled (`mstatus.FS` is not Off).
+    #[inline]
+    pub fn fpu_enabled(&self) -> bool {
+        self.mstatus & MSTATUS_FS != 0
     }
 
     /// Base address of the trap vector.
