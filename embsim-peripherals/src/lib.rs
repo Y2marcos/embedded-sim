@@ -12,6 +12,7 @@
 //!   SPI and I2C controllers with the [`sensors`] models attached.
 //! * [`mesh`]: several boards in lockstep with linked UARTs.
 //! * [`faults`]: TOML fault scripts and the fault injector.
+//! * [`stimulus`]: recorded sensor/GPIO/UART input traces and their player.
 //! * [`board`]: the reference memory map.
 //!
 //! No code in this crate reads host time; all timing is derived from the
@@ -49,6 +50,7 @@ mod regs;
 pub mod sensors;
 pub mod spi;
 pub mod sram;
+pub mod stimulus;
 pub mod sysctl;
 pub mod uart;
 
@@ -63,5 +65,6 @@ pub use ns16550::Ns16550;
 pub use plic::Plic;
 pub use spi::Spi;
 pub use sram::Sram;
+pub use stimulus::{InputPlayer, InputTrace, Stimulus};
 pub use sysctl::SysCtl;
 pub use uart::{Uart, UartBackend};

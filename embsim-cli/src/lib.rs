@@ -1,9 +1,10 @@
-//! Library side of the `embsim` CLI: ELF loading, the traced run loop and
-//! the UART socket link (Unix only).
+//! Library side of the `embsim` CLI: ELF loading, the traced run loop, the
+//! UART socket link (Unix only) and live peripheral input.
 //! Exposed as a library so integration tests can drive it directly.
 #![warn(missing_docs)]
 
 pub mod elf;
+pub mod inputs;
 pub mod link;
 pub mod runner;
 

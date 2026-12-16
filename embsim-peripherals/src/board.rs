@@ -15,6 +15,7 @@
 //! | SPI0   | `0x4000_5000` | 4 KiB   | [`Spi`] + accelerometer, PLIC source 5 |
 //! | UART1  | `0x4000_7000` | 4 KiB   | [`Ns16550`] (16550-compatible, `reg-shift` 2), PLIC source 7 |
 //! | I2C0   | `0x4000_6000` | 4 KiB   | [`I2c`] + temperature sensor (`0x48`) + EEPROM (`0x50`), PLIC source 6 |
+//! | INPUT  | `0x4000_E000` | 4 KiB   | [`crate::stimulus::InputPlayer`], only when an input trace is installed |
 //! | FAULT  | `0x4000_F000` | 4 KiB   | [`crate::faults::FaultInjector`], only when a fault script is installed |
 
 use crate::clint::Clint;
@@ -55,6 +56,7 @@ pub mod map {
     pub const SYSCTL_BASE: u32 = 0x4000_4000;
     pub const SYSCTL_SIZE: u32 = 0x1000;
     pub const FAULT_BASE: u32 = 0x4000_F000;
+    pub const INPUT_BASE: u32 = 0x4000_E000;
     pub const SRAM_BASE: u32 = 0x2000_0000;
     pub const SRAM_SIZE: u32 = 128 * 1024;
     pub const UART0_BASE: u32 = 0x4000_0000;

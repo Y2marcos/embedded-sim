@@ -1,14 +1,14 @@
 //! `embsim`: run bare-metal RV32IMC ELF firmware on the reference board.
 
 use clap::{Parser, Subcommand};
-use embsim_cli::{link, load_elf, run};
+use embsim_cli::{inputs, link, load_elf, run};
 use embsim_core::{Machine, RunExit, SnapshotRing};
 use embsim_debug::Debugger;
 use embsim_peripherals::board::map::FAULT_BASE;
 use embsim_peripherals::faults::FaultScript;
 use embsim_peripherals::uart::StdoutBackend;
 use embsim_peripherals::UartBackend;
-use embsim_peripherals::{Board, BoardConfig};
+use embsim_peripherals::{Board, BoardConfig, InputPlayer, InputTrace, Stimulus};
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -26,6 +26,7 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)] // parsed once
 enum Command {
     /// Load an ELF image and run it.
     Run(RunArgs),
@@ -109,6 +110,32 @@ struct RunArgs {
     /// button on pin 1 at cycle 50000 (repeatable).
     #[arg(long = "gpio", value_name = "PIN=LEVEL@CYCLE")]
     gpio: Vec<String>,
+    /// Replay an input trace: sensor readings, GPIO levels and UART0 bytes
+    /// at virtual cycles (repeatable; written by --record-inputs or by hand).
+    #[arg(long = "inputs", value_name = "FILE")]
+    inputs: Vec<PathBuf>,
+    /// Import a CSV log from a real sensor: `accel=FILE.csv` (time, x, y, z
+    /// in mg) or `temp=FILE.csv` (time, millidegrees C). The first column
+    /// header is cycle, time_s, time_ms or time_us (repeatable).
+    #[arg(long = "inputs-csv", value_name = "SOURCE=FILE")]
+    inputs_csv: Vec<String>,
+    /// Feed live input lines (`accel 12 -40 1003`, `temp 21500`,
+    /// `gpio 1 1`, optionally prefixed by a cycle) from FILE, a FIFO, or `-`
+    /// for stdin, as the firmware runs. Use --record-inputs to keep them.
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["uart_socket", "uart_listen", "gdb", "trace"])]
+    input_stream: Option<PathBuf>,
+    /// Write every input the board received (from all the options above and
+    /// a UART socket link) to an input trace that replays the run exactly.
+    #[arg(long, value_name = "FILE", conflicts_with = "gdb")]
+    record_inputs: Option<PathBuf>,
+    /// Clock rate used to convert CSV timestamps to cycles, and to pace a
+    /// live --input-stream against wall-clock time.
+    #[arg(long, default_value_t = 10_000_000)]
+    cpu_hz: u64,
+    /// With --input-stream: run as fast as possible instead of pacing
+    /// virtual time to wall-clock time at --cpu-hz.
+    #[arg(long, requires = "input_stream")]
+    no_pace: bool,
 }
 
 fn parse_gpio(s: &str) -> Option<(u8, bool, u64)> {
@@ -201,12 +228,36 @@ fn run_cmd(args: RunArgs) -> Result<ExitCode, Box<dyn std::error::Error>> {
         );
     }
 
+    let mut trace = InputTrace::new();
     for g in &args.gpio {
         let (pin, level, at) =
             parse_gpio(g).ok_or_else(|| format!("bad --gpio {g:?}: expected PIN=LEVEL@CYCLE"))?;
-        if let Some(gpio) = machine.bus.device_mut::<embsim_peripherals::Gpio>() {
-            gpio.schedule_input(at, pin, level);
-        }
+        trace.push(at, Stimulus::Gpio { pin, level });
+    }
+    for path in &args.inputs {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let t = InputTrace::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        eprintln!("[embsim] inputs {}: {} event(s)", path.display(), t.len());
+        trace.extend(t);
+    }
+    for spec in &args.inputs_csv {
+        let (source, path) = spec
+            .split_once('=')
+            .ok_or_else(|| format!("bad --inputs-csv {spec:?}: expected SOURCE=FILE"))?;
+        let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+        let t = InputTrace::from_csv(source, &text, args.cpu_hz, 0)
+            .map_err(|e| format!("{path}: {e}"))?;
+        eprintln!("[embsim] {source} samples from {path}: {}", t.len());
+        trace.extend(t);
+    }
+    let use_player =
+        !trace.is_empty() || args.input_stream.is_some() || args.record_inputs.is_some();
+    if use_player {
+        InputPlayer::install(&mut machine, trace)?;
+    }
+    if let (Some(l), Some(_)) = (&mut uart_link, &args.record_inputs) {
+        l.record();
     }
 
     if let Some(path) = &args.uart_replay {
@@ -225,7 +276,28 @@ fn run_cmd(args: RunArgs) -> Result<ExitCode, Box<dyn std::error::Error>> {
     let started = std::time::Instant::now();
     let stderr = std::io::stderr();
     let mut lock = stderr.lock();
-    let report = if let Some(l) = &mut uart_link {
+    let report = if let Some(path) = &args.input_stream {
+        let src: Box<dyn std::io::BufRead + Send> = if path.as_os_str() == "-" {
+            Box::new(std::io::BufReader::new(std::io::stdin()))
+        } else {
+            let f = std::fs::File::open(path)
+                .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+            Box::new(std::io::BufReader::new(f))
+        };
+        let mut live = inputs::LiveInputs::spawn(src);
+        let r = inputs::run_live(
+            &mut machine,
+            &mut live,
+            inputs::LiveOptions {
+                max_cycles: args.max_cycles,
+                slice: link::DEFAULT_SLICE,
+                pace_hz: (!args.no_pace).then_some(args.cpu_hz),
+                idle_timeout: Duration::from_secs(30),
+            },
+        )?;
+        eprintln!("[embsim] input stream: {} event(s)", live.received());
+        r
+    } else if let Some(l) = &mut uart_link {
         link::run_linked(
             &mut machine,
             l,
@@ -247,6 +319,25 @@ fn run_cmd(args: RunArgs) -> Result<ExitCode, Box<dyn std::error::Error>> {
     drop(lock);
     std::io::stdout().flush()?;
     let secs = started.elapsed().as_secs_f64();
+    if let Some(path) = &args.record_inputs {
+        let mut rec = machine
+            .bus
+            .device_mut::<InputPlayer>()
+            .map(|p| p.trace().clone())
+            .unwrap_or_default();
+        if let Some(l) = &uart_link {
+            for (at, bytes) in l.delivered() {
+                rec.push(*at, Stimulus::Uart0(bytes.clone()));
+            }
+        }
+        std::fs::write(path, rec.to_text())
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        eprintln!(
+            "[embsim] recorded {} input event(s) to {}",
+            rec.len(),
+            path.display()
+        );
+    }
     let mips = if secs > 0.0 {
         report.instret as f64 / secs / 1e6
     } else {
