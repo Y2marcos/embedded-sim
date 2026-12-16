@@ -13,7 +13,7 @@ First release.
 - Burst execution and a cached interrupt fast path: about 150 MIPS for
   compute-bound code, 4x the first version, with identical cycle counts.
 - No heap allocation in the execution loop (enforced by a test).
-- `sim-core` builds `no_std` + `alloc`.
+- `embsim-core` builds `no_std` + `alloc`.
 
 ### Board and peripherals
 - Flash (NOR physics: program ANDs, timed erase, stall while busy), SRAM,

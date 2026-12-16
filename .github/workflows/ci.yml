@@ -24,8 +24,8 @@ jobs:
         run: cargo fmt --all --check
       - name: clippy (workspace)
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: clippy (sim-core, no_std, bare-metal RISC-V target)
-        run: cargo clippy -p sim-core --no-default-features --target riscv32imc-unknown-none-elf -- -D warnings
+      - name: clippy (embsim-core, no_std, bare-metal RISC-V target)
+        run: cargo clippy -p embsim-core --no-default-features --target riscv32imc-unknown-none-elf -- -D warnings
       - name: tests
         run: cargo test --workspace
 
@@ -55,7 +55,7 @@ jobs:
       - name: Build and run the firmware template example
         run: |
           make -C examples/template CC=clang
-          cargo run --release -q -p sim-cli -- run examples/template/blinky.elf \
+          cargo run --release -q -p embsim-cli -- run examples/template/blinky.elf \
               --gpio 1=1@3000000 --gpio 1=0@3100000 | tee template.out
           grep -q "10 blinks, 1 button press" template.out
 
@@ -68,6 +68,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: cargo bench (results in the job summary)
-        run: cargo bench -p sim-cli --bench mips
+        run: cargo bench -p embsim-cli --bench mips
         env:
           EMBSIM_BENCH_RUNS: "7"

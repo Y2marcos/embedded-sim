@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["sim-core", "sim-peripherals", "sim-debug", "sim-cli"]
+members = ["embsim-core", "embsim-peripherals", "embsim-debug", "embsim-cli"]
 
 [workspace.package]
 version = "0.1.0"
@@ -13,9 +13,9 @@ keywords = ["risc-v", "emulator", "embedded", "simulator", "deterministic"]
 categories = ["emulators", "embedded", "development-tools::debugging"]
 
 [workspace.dependencies]
-sim-core = { path = "sim-core", version = "0.1.0", default-features = false }
-sim-peripherals = { path = "sim-peripherals", version = "0.1.0" }
-sim-debug = { path = "sim-debug", version = "0.1.0" }
+embsim-core = { path = "embsim-core", version = "0.1.0", default-features = false }
+embsim-peripherals = { path = "embsim-peripherals", version = "0.1.0" }
+embsim-debug = { path = "embsim-debug", version = "0.1.0" }
 thiserror = { version = "2", default-features = false }
 object = { version = "0.41", default-features = false, features = ["read_core", "elf", "std"] }
 clap = { version = "4", features = ["derive"] }

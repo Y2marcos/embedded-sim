@@ -5,7 +5,7 @@ set -eu
 cd "$(dirname "$0")"
 B=build
 mkdir -p "$B"
-OUT=../../sim-cli/tests/fixtures
+OUT=../../embsim-cli/tests/fixtures
 CFLAGS="--target=riscv32-unknown-elf -march=rv32imc -mabi=ilp32 -nostdlib -ffreestanding -fuse-ld=lld -Wl,--no-relax -O2 -I. -I../common -Wall -Wextra -Werror"
 entry() { llvm-nm "$1" | awk '$3 == "_start" { print "0x" $1 }'; }
 app() { # version slot-origin output-image [extra flags]

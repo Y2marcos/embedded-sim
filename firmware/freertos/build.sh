@@ -10,7 +10,7 @@ if [ ! -d "$K" ]; then
     git -C "$K" checkout -q "$REV"
 fi
 P=$K/portable/GCC/RISC-V
-OUT=../../sim-cli/tests/fixtures
+OUT=../../embsim-cli/tests/fixtures
 clang --target=riscv32-unknown-elf -march=rv32imac -mabi=ilp32 -nostdlib -ffreestanding \
     -fuse-ld=lld -Wl,-T,../link.ld -Wl,--no-relax -O2 \
     -I. -Ilibc -I../common -I"$K/include" -I"$P" -I"$P/chip_specific_extensions/RV32I_CLINT_no_extensions" \

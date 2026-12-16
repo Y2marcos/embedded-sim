@@ -21,7 +21,7 @@ jobs:
       - name: Rebuild fixtures
         run: ./zephyr/build-samples.sh
       - name: Fixtures are reproducible
-        run: git diff --exit-code -- sim-cli/tests/fixtures
+        run: git diff --exit-code -- embsim-cli/tests/fixtures
       - uses: dtolnay/rust-toolchain@stable
       - name: Zephyr tests
-        run: cargo test -p sim-cli --test zephyr
+        run: cargo test -p embsim-cli --test zephyr

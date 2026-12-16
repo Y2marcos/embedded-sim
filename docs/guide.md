@@ -30,10 +30,10 @@ You need Rust 1.85 or newer.
 ```sh
 git clone https://github.com/Y2marcos/embedded-sim
 cd embedded-sim
-cargo install --path sim-cli     # installs the `embsim` binary
+cargo install --path embsim-cli     # installs the `embsim` binary
 ```
 
-Or run it in place with `cargo run --release -p sim-cli -- <args>`. Release
+Or run it in place with `cargo run --release -p embsim-cli -- <args>`. Release
 builds matter: a debug build is about 20 times slower.
 
 To build firmware you need clang and lld with the RISC-V target (any LLVM
@@ -44,11 +44,11 @@ debugging.
 ## First run
 
 ```sh
-embsim run sim-cli/tests/fixtures/hello_c.elf
+embsim run embsim-cli/tests/fixtures/hello_c.elf
 ```
 
 ```
-[embsim] loaded sim-cli/tests/fixtures/hello_c.elf (entry 0x08000000)
+[embsim] loaded embsim-cli/tests/fixtures/hello_c.elf (entry 0x08000000)
 HELLO
 fib(30)=832040
 ...
@@ -136,7 +136,7 @@ device event. A program that sleeps most of the time simulates very fast.
 | UART1 | `0x4000_7000` | 7 | 16550-compatible, registers 4 bytes apart |
 
 Every device's register map is a table at the top of its source file in
-`sim-peripherals/src/` (for example `gpio.rs`, `spi.rs`, `i2c.rs`). The
+`embsim-peripherals/src/` (for example `gpio.rs`, `spi.rs`, `i2c.rs`). The
 interrupt controller follows the RISC-V privileged spec: set a source's
 priority above the threshold and enable it in the PLIC, set `mie.MEIE` and
 `mstatus.MIE`, then claim in the handler and write the id back to complete.
@@ -203,14 +203,14 @@ repeatable.
 * **Sensors**: the accelerometer reads `(0, 0, 1000)` mg and the
   temperature sensor 21.50 °C until changed with `Accelerometer::set(x, y, z)`
   and `TempSensor::set_millicelsius(t)`. Their register maps are in
-  `sim-peripherals/src/sensors.rs`; the parts are generic, not copies of any
+  `embsim-peripherals/src/sensors.rs`; the parts are generic, not copies of any
   vendor's device.
 
 `firmware/sensors/sensors.c` reads all of them, round-trips the EEPROM and
 waits for a button press:
 
 ```sh
-embsim run sim-cli/tests/fixtures/sensors.elf --gpio 1=1@40000
+embsim run embsim-cli/tests/fixtures/sensors.elf --gpio 1=1@40000
 ```
 
 ## Several boards
@@ -222,13 +222,13 @@ quantum, so no board can receive a byte in its past, and the mesh replays
 exactly.
 
 ```sh
-embsim mesh sim-cli/tests/fixtures/link_ping.elf sim-cli/tests/fixtures/link_pong.elf
+embsim mesh embsim-cli/tests/fixtures/link_ping.elf embsim-cli/tests/fixtures/link_pong.elf
 embsim mesh a.elf b.elf c.elf d.elf --link 0-1 --link 2-3 --latency 500
 ```
 
 Each board's output lines are prefixed `[0] `, `[1] `, and so on. The run
 ends when every board has halted and no bytes are in flight, or at
-`--max-cycles`. From Rust, `sim_peripherals::mesh::Mesh` gives access to each
+`--max-cycles`. From Rust, `embsim_peripherals::mesh::Mesh` gives access to each
 board between runs.
 
 **In separate processes (sockets)**: `--uart-listen` / `--uart-socket`
@@ -261,14 +261,14 @@ bit = 3
 ```
 
 ```sh
-embsim run sim-cli/tests/fixtures/ota.elf --fault-script firmware/faults/erase_brownout.toml
+embsim run embsim-cli/tests/fixtures/ota.elf --fault-script firmware/faults/erase_brownout.toml
 ```
 
 A brownout during a flash operation corrupts the affected bits with a
 probability that grows with how far the operation got, from a seeded random
 generator, so the same script always produces the same corruption. See
-`sim-peripherals/src/faults.rs` for every field, and
-`firmware/ota_boot/` plus `sim-cli/tests/ota_boot.rs` for a bootloader that
+`embsim-peripherals/src/faults.rs` for every field, and
+`firmware/ota_boot/` plus `embsim-cli/tests/ota_boot.rs` for a bootloader that
 is tested against a power cut at every stage of an update.
 
 ## FreeRTOS
@@ -334,9 +334,9 @@ Notes:
 The crates can be embedded in your own Rust tests:
 
 ```rust
-use sim_cli::load_elf;
-use sim_core::RunExit;
-use sim_peripherals::{Board, BoardConfig, Uart};
+use embsim_cli::load_elf;
+use embsim_core::RunExit;
+use embsim_peripherals::{Board, BoardConfig, Uart};
 
 let mut m = Board::build(BoardConfig { capture_uart: true, ..Default::default() })?;
 load_elf(&mut m, &std::fs::read("fw.elf")?)?;
@@ -346,10 +346,10 @@ assert!(matches!(exit, RunExit::WfiHalt { .. }));
 let out = m.bus.device_mut::<Uart>().unwrap().captured_string();
 ```
 
-`sim-core` builds without `std` (`--no-default-features`, needs `alloc`), so
+`embsim-core` builds without `std` (`--no-default-features`, needs `alloc`), so
 the CPU and bus can run on embedded hosts too.
 `Machine::save_state` / `restore_state` let a test fork a run at any point,
-and `sim_core::snapshot::SnapshotRing` keeps cheap copy-on-write snapshots
+and `embsim_core::snapshot::SnapshotRing` keeps cheap copy-on-write snapshots
 for seeking backwards.
 
 ## Troubleshooting

@@ -1,0 +1,356 @@
+//! `embsim`: run bare-metal RV32IMC ELF firmware on the reference board.
+
+use clap::{Parser, Subcommand};
+use embsim_cli::{link, load_elf, run};
+use embsim_core::{Machine, RunExit, SnapshotRing};
+use embsim_debug::Debugger;
+use embsim_peripherals::board::map::FAULT_BASE;
+use embsim_peripherals::faults::FaultScript;
+use embsim_peripherals::uart::StdoutBackend;
+use embsim_peripherals::UartBackend;
+use embsim_peripherals::{Board, BoardConfig};
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Duration;
+
+#[derive(Parser)]
+#[command(
+    name = "embsim",
+    version,
+    about = "Deterministic RISC-V embedded system simulator"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Load an ELF image and run it.
+    Run(RunArgs),
+    /// Run several boards in lockstep on one virtual clock, with UART0s
+    /// linked in pairs. Fully deterministic.
+    Mesh(MeshArgs),
+}
+
+#[derive(clap::Args)]
+struct MeshArgs {
+    /// One ELF per board (board 0, 1, ...).
+    #[arg(required = true, num_args = 1..)]
+    elves: Vec<PathBuf>,
+    /// Link UART0 of two boards, e.g. `--link 0-1` (repeatable). Default
+    /// with exactly two boards: 0-1.
+    #[arg(long = "link", value_name = "A-B")]
+    links: Vec<String>,
+    /// Cycles from a byte leaving one board to arriving at its peer (also
+    /// the lockstep quantum).
+    #[arg(long, default_value_t = embsim_peripherals::mesh::DEFAULT_LATENCY)]
+    latency: u64,
+    /// Stop after this many cycles of shared virtual time.
+    #[arg(long, default_value_t = 100_000_000)]
+    max_cycles: u64,
+}
+
+/// Writes a board's UART0 output to stdout, each line prefixed with `[n] `.
+struct Prefixed {
+    board: usize,
+    line: Vec<u8>,
+}
+
+impl UartBackend for Prefixed {
+    fn transmit(&mut self, byte: u8, _cycle: u64) {
+        self.line.push(byte);
+        if byte == b'\n' {
+            let mut out = std::io::stdout().lock();
+            let _ = write!(out, "[{}] ", self.board);
+            let _ = out.write_all(&self.line);
+            let _ = out.flush();
+            self.line.clear();
+        }
+    }
+}
+
+#[derive(clap::Args)]
+struct RunArgs {
+    /// Bare-metal RV32IMC(A) ELF file.
+    elf: PathBuf,
+    /// Stop after this many virtual cycles.
+    #[arg(long, default_value_t = 100_000_000)]
+    max_cycles: u64,
+    /// Print every executed instruction to stderr.
+    #[arg(long)]
+    trace: bool,
+    /// Serve the firmware to GDB (remote serial protocol, with reverse
+    /// execution) instead of running it.
+    #[arg(long)]
+    gdb: bool,
+    /// GDB server port.
+    #[arg(long, default_value_t = 3333, requires = "gdb")]
+    gdb_port: u16,
+    /// TOML fault-injection script (brownouts, bit flips).
+    #[arg(long, value_name = "FILE.toml")]
+    fault_script: Option<PathBuf>,
+    /// Bridge UART0 to a Unix domain socket another embsim listens on
+    /// (waits up to 10 s for it to appear).
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["uart_listen", "gdb", "trace"])]
+    uart_socket: Option<PathBuf>,
+    /// Bridge UART0 to a new Unix domain socket and wait for one peer.
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["gdb", "trace"])]
+    uart_listen: Option<PathBuf>,
+    /// With a UART socket: record every received chunk and its cycle.
+    #[arg(long, value_name = "FILE")]
+    uart_log: Option<PathBuf>,
+    /// Feed UART0 RX from a log written by --uart-log (reproduces a linked
+    /// run without its peer).
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["uart_socket", "uart_listen"])]
+    uart_replay: Option<PathBuf>,
+    /// Drive a GPIO input: `PIN=LEVEL@CYCLE`, e.g. `1=1@50000` presses a
+    /// button on pin 1 at cycle 50000 (repeatable).
+    #[arg(long = "gpio", value_name = "PIN=LEVEL@CYCLE")]
+    gpio: Vec<String>,
+}
+
+fn parse_gpio(s: &str) -> Option<(u8, bool, u64)> {
+    let (pin, rest) = s.split_once('=')?;
+    let (level, at) = rest.split_once('@')?;
+    let pin: u8 = pin.trim().parse().ok().filter(|p| *p < 32)?;
+    let level = match level.trim() {
+        "0" | "low" => false,
+        "1" | "high" => true,
+        _ => return None,
+    };
+    Some((pin, level, at.trim().replace('_', "").parse().ok()?))
+}
+
+/// Sends UART0 output to the socket and mirrors it on stdout.
+struct Tee(Box<dyn UartBackend>);
+
+impl UartBackend for Tee {
+    fn transmit(&mut self, byte: u8, cycle: u64) {
+        self.0.transmit(byte, cycle);
+        StdoutBackend.transmit(byte, cycle);
+    }
+}
+
+/// Exit codes: 0 = firmware halted (asleep in wfi with nothing left to wake it),
+/// 2 = cycle limit reached, 3 = CPU lockup, 1 = usage/load error.
+fn main() -> ExitCode {
+    let result = match Cli::parse().command {
+        Command::Run(args) => run_cmd(args),
+        Command::Mesh(args) => mesh_cmd(args),
+    };
+    match result {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("embsim: error: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn run_cmd(args: RunArgs) -> Result<ExitCode, Box<dyn std::error::Error>> {
+    let image =
+        std::fs::read(&args.elf).map_err(|e| format!("cannot read {}: {e}", args.elf.display()))?;
+    let linked = match (&args.uart_socket, &args.uart_listen) {
+        (Some(p), _) => Some(
+            link::connect(p, Duration::from_secs(10))
+                .map_err(|e| format!("cannot connect to {}: {e}", p.display()))?,
+        ),
+        (None, Some(p)) => {
+            eprintln!("[embsim] waiting for a peer on {}", p.display());
+            Some(link::listen(p).map_err(|e| format!("cannot listen on {}: {e}", p.display()))?)
+        }
+        (None, None) => None,
+    };
+    let (backend, mut uart_link): (Box<dyn UartBackend>, _) = match linked {
+        Some(stream) => {
+            let log: Option<Box<dyn Write + Send>> = match &args.uart_log {
+                Some(p) => {
+                    Some(Box::new(std::fs::File::create(p).map_err(|e| {
+                        format!("cannot create {}: {e}", p.display())
+                    })?))
+                }
+                None => None,
+            };
+            let (tx, rx) = link::UartLink::new(stream, log)?;
+            (Box::new(Tee(tx)), Some(rx))
+        }
+        None => (Box::new(StdoutBackend), None),
+    };
+    let mut machine = Board::build(BoardConfig {
+        uart_backend: Some(backend),
+        uart1_backend: Some(Box::new(StdoutBackend)),
+        ..BoardConfig::default()
+    })?;
+    let loaded = load_elf(&mut machine, &image)?;
+    eprintln!(
+        "[embsim] loaded {} (entry {:#010x})",
+        args.elf.display(),
+        loaded.entry
+    );
+    if let Some(path) = &args.fault_script {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let script = FaultScript::from_toml(&text)?;
+        script.install(&mut machine, FAULT_BASE)?;
+        eprintln!(
+            "[embsim] fault script {}: {} fault(s) armed",
+            path.display(),
+            script.faults.len()
+        );
+    }
+
+    for g in &args.gpio {
+        let (pin, level, at) =
+            parse_gpio(g).ok_or_else(|| format!("bad --gpio {g:?}: expected PIN=LEVEL@CYCLE"))?;
+        if let Some(gpio) = machine.bus.device_mut::<embsim_peripherals::Gpio>() {
+            gpio.schedule_input(at, pin, level);
+        }
+    }
+
+    if let Some(path) = &args.uart_replay {
+        let file = std::fs::File::open(path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let n = link::replay_log(&mut machine, std::io::BufReader::new(file))?;
+        eprintln!("[embsim] UART replay {}: {n} chunk(s)", path.display());
+    }
+
+    if args.gdb {
+        return serve_gdb(machine, args.gdb_port);
+    }
+
+    // Host wall-clock time is only used here, for the MIPS report; it never
+    // influences simulation.
+    let started = std::time::Instant::now();
+    let stderr = std::io::stderr();
+    let mut lock = stderr.lock();
+    let report = if let Some(l) = &mut uart_link {
+        link::run_linked(
+            &mut machine,
+            l,
+            args.max_cycles,
+            link::DEFAULT_SLICE,
+            Duration::from_secs(30),
+        )?
+    } else {
+        run(
+            &mut machine,
+            args.max_cycles,
+            if args.trace {
+                Some(&mut lock as &mut dyn Write)
+            } else {
+                None
+            },
+        )?
+    };
+    drop(lock);
+    std::io::stdout().flush()?;
+    let secs = started.elapsed().as_secs_f64();
+    let mips = if secs > 0.0 {
+        report.instret as f64 / secs / 1e6
+    } else {
+        0.0
+    };
+
+    let (what, code) = match report.exit {
+        RunExit::WfiHalt { pc } => (
+            format!("halted (asleep in wfi, nothing left to wake it) at {pc:#010x}"),
+            0,
+        ),
+        RunExit::CycleLimit => ("cycle limit reached".to_string(), 2),
+        RunExit::Lockup { pc, cause } => (format!("LOCKUP at {pc:#010x}: {cause}"), 3),
+    };
+    let stats = machine.stats();
+    eprintln!(
+        "[embsim] {what}; {} cycles, {} instructions, {mips:.1} MIPS (host)",
+        report.cycles, report.instret
+    );
+    if stats.cold_resets > 0 {
+        eprintln!(
+            "[embsim] resets: {} ({} brownout, {} watchdog)",
+            stats.cold_resets, stats.brownouts, stats.watchdog_resets
+        );
+    }
+    Ok(ExitCode::from(code))
+}
+
+/// Wait for one GDB client on 127.0.0.1:`port` and serve it until it
+/// detaches.
+fn serve_gdb(machine: Machine, port: u16) -> Result<ExitCode, Box<dyn std::error::Error>> {
+    let mut dbg = Debugger::new(
+        machine,
+        SnapshotRing::DEFAULT_INTERVAL,
+        SnapshotRing::DEFAULT_CAPACITY,
+    );
+    let listener = embsim_debug::server::bind(("127.0.0.1", port))
+        .map_err(|e| format!("cannot listen on 127.0.0.1:{port}: {e}"))?;
+    eprintln!(
+        "[embsim] GDB server listening on {}; connect with: target remote :{port}",
+        listener.local_addr()?
+    );
+    embsim_debug::server::serve(&listener, &mut dbg)?;
+    std::io::stdout().flush()?;
+    eprintln!(
+        "[embsim] GDB client detached at cycle {}",
+        dbg.machine.cycles()
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+fn mesh_cmd(args: MeshArgs) -> Result<ExitCode, Box<dyn std::error::Error>> {
+    use embsim_peripherals::mesh::{tap, Mesh};
+    let mut mesh = Mesh::new(args.latency);
+    for (i, path) in args.elves.iter().enumerate() {
+        let image =
+            std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let (log, backend) = tap(Some(Box::new(Prefixed {
+            board: i,
+            line: Vec::new(),
+        })));
+        let mut m = Board::build(BoardConfig {
+            uart_backend: Some(backend),
+            ..BoardConfig::default()
+        })?;
+        load_elf(&mut m, &image)?;
+        mesh.add(m, log);
+        eprintln!("[embsim] board {i}: {}", path.display());
+    }
+    let links: Vec<String> = if args.links.is_empty() && args.elves.len() == 2 {
+        vec!["0-1".into()]
+    } else {
+        args.links
+    };
+    for l in &links {
+        let parse = || -> Option<(usize, usize)> {
+            let (a, b) = l.split_once('-')?;
+            Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+        };
+        let (a, b) = parse().ok_or_else(|| format!("bad --link {l:?}: expected A-B"))?;
+        mesh.link(a, b)?;
+        eprintln!("[embsim] link {a} <-> {b} ({} cycles)", args.latency);
+    }
+    let report = mesh.run(args.max_cycles);
+    std::io::stdout().flush()?;
+    let mut code = 0;
+    for (i, e) in report.exits.iter().enumerate() {
+        let what = match e {
+            RunExit::WfiHalt { pc } => format!("halted at {pc:#010x}"),
+            RunExit::CycleLimit => {
+                code = code.max(2);
+                "cycle limit reached".into()
+            }
+            RunExit::Lockup { pc, cause } => {
+                code = 3;
+                format!("LOCKUP at {pc:#010x}: {cause}")
+            }
+        };
+        let cycles = mesh.board(i).map_or(0, |m| m.cycles());
+        eprintln!("[embsim] board {i}: {what} ({cycles} cycles)");
+    }
+    eprintln!(
+        "[embsim] mesh: {} cycles of shared time, {} bytes over links",
+        report.cycles, report.bytes
+    );
+    Ok(ExitCode::from(code))
+}

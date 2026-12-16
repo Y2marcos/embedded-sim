@@ -28,7 +28,7 @@ jobs:
       - name: Test
         run: cargo test --workspace --release
       - name: Build
-        run: cargo build --release -p sim-cli --target ${{ matrix.target }}
+        run: cargo build --release -p embsim-cli --target ${{ matrix.target }}
       - name: Package
         shell: bash
         run: |

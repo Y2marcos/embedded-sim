@@ -26,10 +26,10 @@ New here? Start with the [user guide](docs/guide.md) and the
 
 | Crate | Contents |
 |-------|----------|
-| `sim-core` | `Cpu` (RV32IMAC, M-mode CSRs, `cycle`/`time`/`instret` counters, precise traps and interrupts), `decode` (compressed instructions expanded to base ops), `DecodeCache` (halfword-indexed, range invalidation), `BusDevice` / `SystemBus`, `VirtualClock` (BinaryHeap event scheduler), `Machine` run loop with `wfi` fast-forward and cold reset. `no_std` + `alloc` with `--no-default-features` (builds for `riscv32imc-unknown-none-elf`). |
-| `sim-peripherals` | `Sram` (4 KiB dirty-page bitmap), `Uart` (16-byte FIFOs, baud timing, IRQ, scripted RX), `Clint`, `Plic`, `Dma` (4 channels, bus master, flow control), `Iwdg`, NOR `Flash` controller, `SysCtl` (reset cause), `Gpio`, `Spi` + accelerometer, `I2c` + temperature sensor and EEPROM, `Ns16550` (UART1), `faults` (TOML scripts + injector), `mesh` (lockstep multi-board), reference `Board`. |
-| `sim-debug` | GDB remote serial protocol server: breakpoints, write/read/access watchpoints, registers and memory, single step, reverse step/continue, `monitor rewind`/`fault brownout`/`stats`. |
-| `sim-cli` | `embsim` binary, ELF loader (`object`), traced run loop. |
+| `embsim-core` | `Cpu` (RV32IMAC, M-mode CSRs, `cycle`/`time`/`instret` counters, precise traps and interrupts), `decode` (compressed instructions expanded to base ops), `DecodeCache` (halfword-indexed, range invalidation), `BusDevice` / `SystemBus`, `VirtualClock` (BinaryHeap event scheduler), `Machine` run loop with `wfi` fast-forward and cold reset. `no_std` + `alloc` with `--no-default-features` (builds for `riscv32imc-unknown-none-elf`). |
+| `embsim-peripherals` | `Sram` (4 KiB dirty-page bitmap), `Uart` (16-byte FIFOs, baud timing, IRQ, scripted RX), `Clint`, `Plic`, `Dma` (4 channels, bus master, flow control), `Iwdg`, NOR `Flash` controller, `SysCtl` (reset cause), `Gpio`, `Spi` + accelerometer, `I2c` + temperature sensor and EEPROM, `Ns16550` (UART1), `faults` (TOML scripts + injector), `mesh` (lockstep multi-board), reference `Board`. |
+| `embsim-debug` | GDB remote serial protocol server: breakpoints, write/read/access watchpoints, registers and memory, single step, reverse step/continue, `monitor rewind`/`fault brownout`/`stats`. |
+| `embsim-cli` | `embsim` binary, ELF loader (`object`), traced run loop. |
 
 ## Memory map
 
@@ -55,8 +55,8 @@ Register maps are documented at the top of each device's source file.
 ## Usage
 
 ```sh
-cargo run --release -p sim-cli -- run sim-cli/tests/fixtures/hello_c.elf
-cargo run --release -p sim-cli -- run firmware.elf --trace --max-cycles 1000000
+cargo run --release -p embsim-cli -- run embsim-cli/tests/fixtures/hello_c.elf
+cargo run --release -p embsim-cli -- run firmware.elf --trace --max-cycles 1000000
 ```
 
 Firmware ends the run by sleeping in `wfi` when no device has any future
@@ -67,18 +67,18 @@ trap vector), 1 usage/load error.
 Fault injection:
 
 ```sh
-cargo run --release -p sim-cli -- run sim-cli/tests/fixtures/ota.elf \
+cargo run --release -p embsim-cli -- run embsim-cli/tests/fixtures/ota.elf \
     --fault-script firmware/faults/erase_brownout.toml
 ```
 
-See `sim-peripherals/src/faults.rs` for the script format (brownout at a
+See `embsim-peripherals/src/faults.rs` for the script format (brownout at a
 cycle or at a fraction of the Nth flash program/erase, bit flips at a cycle).
 
 Debugging with GDB (any RISC-V capable GDB, e.g. `gdb-multiarch`):
 
 ```sh
-cargo run --release -p sim-cli -- run sim-cli/tests/fixtures/hello_c.elf --gdb --gdb-port 3333
-gdb-multiarch sim-cli/tests/fixtures/hello_c.elf \
+cargo run --release -p embsim-cli -- run embsim-cli/tests/fixtures/hello_c.elf --gdb --gdb-port 3333
+gdb-multiarch embsim-cli/tests/fixtures/hello_c.elf \
     -ex 'set architecture riscv:rv32' -ex 'target remote :3333'
 ```
 
@@ -101,10 +101,10 @@ Linking two boards over UART0 (Unix domain sockets): one side listens, the
 other connects. UART0 output also goes to each process's stdout.
 
 ```sh
-embsim run sim-cli/tests/fixtures/link_pong.elf --uart-listen /tmp/uart.sock --uart-log pong.rxlog &
-embsim run sim-cli/tests/fixtures/link_ping.elf --uart-socket /tmp/uart.sock
+embsim run embsim-cli/tests/fixtures/link_pong.elf --uart-listen /tmp/uart.sock --uart-log pong.rxlog &
+embsim run embsim-cli/tests/fixtures/link_ping.elf --uart-socket /tmp/uart.sock
 # Reproduce the pong board's run alone, bit for bit, from what it received:
-embsim run sim-cli/tests/fixtures/link_pong.elf --uart-replay pong.rxlog
+embsim run embsim-cli/tests/fixtures/link_pong.elf --uart-replay pong.rxlog
 ```
 
 Received bytes reach UART0 at the current virtual cycle, at the UART's baud
@@ -118,15 +118,15 @@ header, commit word last) and resets. Cut the power while the commit word is
 being programmed and watch it fall back to v1 and finish the update:
 
 ```sh
-embsim run sim-cli/tests/fixtures/ota_boot.elf --fault-script firmware/faults/ota_boot_commit.toml
+embsim run embsim-cli/tests/fixtures/ota_boot.elf --fault-script firmware/faults/ota_boot_commit.toml
 ```
 
-`sim-cli/tests/ota_boot.rs` sweeps the power cut across the sector erase and
+`embsim-cli/tests/ota_boot.rs` sweeps the power cut across the sector erase and
 every stage of programming; every run must end in v2 without bricking.
 
 FreeRTOS: `firmware/freertos/` builds the upstream kernel (pinned commit,
 `RV32I_CLINT_no_extensions` port) with tasks, a queue, a mutex and a software
-timer; it runs unmodified (`sim-cli/tests/fixtures/freertos.elf`).
+timer; it runs unmodified (`embsim-cli/tests/fixtures/freertos.elf`).
 
 GPIO and sensors (`firmware/sensors/`): drive an input pin at a virtual
 cycle with `--gpio PIN=LEVEL@CYCLE` (repeatable). Sensor readings are set by
@@ -134,7 +134,7 @@ the host API (`Accelerometer::set`, `TempSensor::set_millicelsius`), never by
 host clocks:
 
 ```sh
-embsim run sim-cli/tests/fixtures/sensors.elf --gpio 1=1@40000
+embsim run embsim-cli/tests/fixtures/sensors.elf --gpio 1=1@40000
 ```
 
 Lockstep mesh: several boards in one process on one virtual clock, UART0s
@@ -143,7 +143,7 @@ latency is also the lockstep quantum, so the whole mesh replays bit for bit
 without logs. Output lines are prefixed with the board number.
 
 ```sh
-embsim mesh sim-cli/tests/fixtures/link_ping.elf sim-cli/tests/fixtures/link_pong.elf --latency 200
+embsim mesh embsim-cli/tests/fixtures/link_ping.elf embsim-cli/tests/fixtures/link_pong.elf --latency 200
 embsim mesh a.elf b.elf c.elf d.elf --link 0-1 --link 2-3   # links are point to point
 ```
 
@@ -169,7 +169,7 @@ VS Code: `.vscode/launch.json` (C/C++ extension + `gdb-multiarch`) starts
 The tasks `embsim: run Zephyr sample` and `embsim: Zephyr tests` (Terminal >
 Run Task) run the Zephyr fixtures and their tests.
 
-Benchmark: `cargo bench -p sim-cli --bench mips` prints host MIPS for a
+Benchmark: `cargo bench -p embsim-cli --bench mips` prints host MIPS for a
 compute kernel (with and without snapshots), FreeRTOS and the atomics test;
 CI publishes the table in the job summary. On one core of the development
 container:
@@ -193,7 +193,7 @@ fixtures with clang + lld.
 * **No panics on bad firmware.** Unmapped, misaligned and protected accesses
   become `LoadAccessFault` / `StoreAccessFault` / `*AddressMisaligned`
   traps; undecodable or reserved encodings become `IllegalInstruction`.
-* **No allocation in the hot loop.** Enforced by `sim-cli/tests/no_alloc.rs`
+* **No allocation in the hot loop.** Enforced by `embsim-cli/tests/no_alloc.rs`
   with a counting global allocator.
 * **Event-driven devices.** Each device reports its next deadline
   (`BusDevice::next_event`) to the `VirtualClock` heap. Devices are ticked

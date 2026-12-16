@@ -1,4 +1,4 @@
-/* Reference board memory map (see sim-peripherals/src/board.rs). */
+/* Reference board memory map (see embsim-peripherals/src/board.rs). */
 OUTPUT_ARCH(riscv)
 ENTRY(_start)
 

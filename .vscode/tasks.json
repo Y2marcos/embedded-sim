@@ -5,7 +5,7 @@
     {
       "label": "embsim: GDB server",
       "type": "shell",
-      "command": "cargo run --release -q -p sim-cli -- run ${config:embsim.firmware} --gdb --gdb-port 3333",
+      "command": "cargo run --release -q -p embsim-cli -- run ${config:embsim.firmware} --gdb --gdb-port 3333",
       "isBackground": true,
       "problemMatcher": {
         "owner": "embsim",
@@ -21,14 +21,14 @@
     {
       "label": "embsim: run Zephyr sample",
       "type": "shell",
-      "command": "cargo run --release -q -p sim-cli -- run sim-cli/tests/fixtures/zephyr_${input:zephyrSample}.elf --max-cycles 60000000",
+      "command": "cargo run --release -q -p embsim-cli -- run embsim-cli/tests/fixtures/zephyr_${input:zephyrSample}.elf --max-cycles 60000000",
       "problemMatcher": [],
       "presentation": { "reveal": "always", "panel": "dedicated" }
     },
     {
       "label": "embsim: Zephyr tests",
       "type": "shell",
-      "command": "cargo test -p sim-cli --test zephyr",
+      "command": "cargo test -p embsim-cli --test zephyr",
       "group": "test",
       "problemMatcher": ["$rustc"]
     }

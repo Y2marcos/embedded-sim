@@ -1,5 +1,5 @@
 #!/bin/sh
-# Rebuild the Zephyr test fixtures (sim-cli/tests/fixtures/zephyr_*.elf).
+# Rebuild the Zephyr test fixtures (embembsim-cli/tests/fixtures/zephyr_*.elf).
 #
 # Needs: git, python3 (venv), cmake >= 3.20, ninja, dtc, clang/lld >= 14 with
 # the RISC-V target. No Zephyr SDK is required: this uses the host/llvm
@@ -7,7 +7,7 @@
 set -eu
 ZEPHYR_COMMIT=4de97358bcb46f2d7b6eba68aa8c3521b018ab60
 HERE=$(cd "$(dirname "$0")" && pwd)
-OUT="$HERE/../sim-cli/tests/fixtures"
+OUT="$HERE/../embsim-cli/tests/fixtures"
 WORK=${ZEPHYR_WORK:-${TMPDIR:-/tmp}/embsim-zephyr}
 
 mkdir -p "$WORK"
