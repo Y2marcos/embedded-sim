@@ -17,5 +17,6 @@ clang $CFLAGS -march=rv32imac -O2 -o "$OUT/atomics.elf" common/crt0.S atomics/at
 clang $CFLAGS -O2 -DPING -o "$OUT/link_ping.elf" common/crt0.S link/node.c
 clang $CFLAGS -O2 -DPONG -o "$OUT/link_pong.elf" common/crt0.S link/node.c
 clang $CFLAGS -O2 -o "$OUT/bench.elf" common/crt0.S bench/bench.c
+clang $CFLAGS -O2 $DEBUG -o "$OUT/fuzz_target.elf" common/crt0.S fuzz/target.c
 clang $CFLAGS -march=rv32imafdc -mabi=ilp32d -O2 $DEBUG -ffp-contract=off -fno-math-errno -o "$OUT/fpu.elf" common/crt0.S fpu/fpu.c
 ls "$OUT"

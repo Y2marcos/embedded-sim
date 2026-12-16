@@ -4,6 +4,7 @@
 #![warn(missing_docs)]
 
 pub mod elf;
+pub mod fuzz;
 pub mod inputs;
 pub mod link;
 pub mod profile;

@@ -33,6 +33,50 @@ enum Command {
     /// Run several boards in lockstep on one virtual clock, with UART0s
     /// linked in pairs. Fully deterministic.
     Mesh(MeshArgs),
+    /// Coverage-guided fuzzing: random sensor/GPIO/UART inputs and injected
+    /// brownouts, each run restarted from a snapshot. Crashes are saved as
+    /// input traces + fault scripts that `embsim run` replays.
+    Fuzz(FuzzArgs),
+}
+
+#[derive(clap::Args)]
+struct FuzzArgs {
+    /// Firmware ELF (reference board).
+    elf: PathBuf,
+    /// Number of runs.
+    #[arg(long, default_value_t = 1000)]
+    runs: u64,
+    /// Cycles per run, from the start point.
+    #[arg(long, default_value_t = 500_000)]
+    budget: u64,
+    /// Random seed: the same seed finds the same crashes in the same order.
+    #[arg(long, default_value_t = 1)]
+    seed: u64,
+    /// Start every run at this cycle (default: power-on).
+    #[arg(long, conflicts_with = "start_symbol")]
+    start_cycle: Option<u64>,
+    /// Start every run when execution first reaches this function.
+    #[arg(long, value_name = "NAME")]
+    start_symbol: Option<String>,
+    /// Inputs and faults to use: accel, temp, gpio, uart, brownout,
+    /// flash-brownout, bitflip (SRAM), or all.
+    #[arg(long, default_value = "accel,temp,gpio,uart,brownout,flash-brownout")]
+    mutate: String,
+    /// UART0 output that marks a crash (repeatable; default: PANIC).
+    #[arg(long = "crash-on", value_name = "TEXT")]
+    crash_on: Vec<String>,
+    /// Do not treat watchdog resets as crashes.
+    #[arg(long)]
+    allow_watchdog: bool,
+    /// Do not treat exceptions as crashes (for firmware that handles them).
+    #[arg(long)]
+    allow_traps: bool,
+    /// Keep crash reproducers as found instead of minimising them.
+    #[arg(long)]
+    no_minimize: bool,
+    /// Directory for crash reproducers.
+    #[arg(long, default_value = "fuzz-out")]
+    out: PathBuf,
 }
 
 #[derive(clap::Args)]
@@ -172,11 +216,13 @@ impl UartBackend for Tee {
 }
 
 /// Exit codes: 0 = firmware halted (asleep in wfi with nothing left to wake it),
-/// 2 = cycle limit reached, 3 = CPU lockup, 1 = usage/load error.
+/// 2 = cycle limit reached, 3 = CPU lockup, 1 = usage/load error;
+/// `fuzz`: 0 = no crash found, 4 = crashes found.
 fn main() -> ExitCode {
     let result = match Cli::parse().command {
         Command::Run(args) => run_cmd(args),
         Command::Mesh(args) => mesh_cmd(args),
+        Command::Fuzz(args) => fuzz_cmd(args),
     };
     match result {
         Ok(code) => code,
@@ -479,4 +525,135 @@ fn mesh_cmd(args: MeshArgs) -> Result<ExitCode, Box<dyn std::error::Error>> {
         report.cycles, report.bytes
     );
     Ok(ExitCode::from(code))
+}
+
+fn fuzz_cmd(args: FuzzArgs) -> Result<ExitCode, Box<dyn std::error::Error>> {
+    use embsim_cli::fuzz::{reproduce, FuzzConfig, Fuzzer, Mutators, Start};
+    let image =
+        std::fs::read(&args.elf).map_err(|e| format!("cannot read {}: {e}", args.elf.display()))?;
+    let build = || -> Result<Machine, Box<dyn std::error::Error>> {
+        let mut m = Board::build(BoardConfig {
+            capture_uart: true,
+            ..BoardConfig::default()
+        })?;
+        load_elf(&mut m, &image)?;
+        Ok(m)
+    };
+    let start = match (&args.start_symbol, args.start_cycle) {
+        (Some(name), _) => {
+            let syms = profile::Symbols::from_elf(&image)?;
+            let f = syms
+                .functions()
+                .iter()
+                .find(|f| &f.name == name)
+                .ok_or_else(|| format!("no function named {name:?} in the ELF"))?;
+            Start::Pc(f.start)
+        }
+        (None, c) => Start::Cycle(c.unwrap_or(0)),
+    };
+    let cfg = FuzzConfig {
+        budget: args.budget,
+        seed: args.seed,
+        start,
+        mutators: Mutators::parse(&args.mutate)?,
+        crash_on: if args.crash_on.is_empty() {
+            vec!["PANIC".into()]
+        } else {
+            args.crash_on.clone()
+        },
+        watchdog_is_crash: !args.allow_watchdog,
+        traps_are_crashes: !args.allow_traps,
+        minimize: !args.no_minimize,
+        text: profile::Symbols::from_elf(&image).ok().and_then(|s| {
+            let lo = s.functions().iter().map(|f| f.start).min()?;
+            let hi = s.functions().iter().map(|f| f.end).max()?;
+            Some((lo, hi))
+        }),
+    };
+    let syms = profile::Symbols::from_elf(&image).unwrap_or_default();
+    let mut fz = Fuzzer::new(build()?, cfg.clone())?;
+    let (from, to) = (fz.start_cycle(), fz.end_cycle());
+    eprintln!(
+        "[fuzz] {}: runs {from}..{to} cycles from a snapshot, seed {}",
+        args.elf.display(),
+        args.seed
+    );
+    std::fs::create_dir_all(&args.out)
+        .map_err(|e| format!("cannot create {}: {e}", args.out.display()))?;
+    let started = std::time::Instant::now();
+    let mut saved = 0usize;
+    let stem = args
+        .elf
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "fw".into());
+    let report_new =
+        |fz: &mut Fuzzer, saved: &mut usize| -> Result<(), Box<dyn std::error::Error>> {
+            // Crashes are kept sorted by signature; save any not yet on disk.
+            for c in fz.crashes().cloned().collect::<Vec<_>>() {
+                let base = args.out.join(format!("{stem}-crash-{}", c.found_at_run));
+                let inputs = base.with_extension("inputs");
+                if inputs.exists() {
+                    continue;
+                }
+                let faults = base.with_extension("toml");
+                std::fs::write(&inputs, c.case.inputs.to_text())?;
+                std::fs::write(&faults, c.case.fault_script().to_toml())?;
+                let again = reproduce(build()?, &c.case, to, &cfg)?;
+                let ok = again.as_ref() == Some(&c.kind);
+                let place = match c.kind {
+                    embsim_cli::fuzz::CrashKind::Trap { from: Some(f), .. } => {
+                        format!(" [jump from {}]", syms.describe(f))
+                    }
+                    embsim_cli::fuzz::CrashKind::Trap { pc, .. }
+                    | embsim_cli::fuzz::CrashKind::Lockup { pc, .. } => {
+                        format!(" [in {}]", syms.describe(pc))
+                    }
+                    _ => String::new(),
+                };
+                eprintln!(
+                    "[fuzz] run {}: CRASH {}{place} ({} input(s), {} fault(s)){}",
+                    c.found_at_run,
+                    c.kind.signature(),
+                    c.case.inputs.len(),
+                    c.case.faults.len(),
+                    if ok {
+                        ""
+                    } else {
+                        " [did not reproduce from power-on]"
+                    }
+                );
+                eprintln!(
+                "[fuzz]   reproduce: embsim run {} --inputs {} --fault-script {} --max-cycles {to}",
+                args.elf.display(),
+                inputs.display(),
+                faults.display()
+            );
+                *saved += 1;
+            }
+            Ok(())
+        };
+    report_new(&mut fz, &mut saved)?;
+    for i in 1..=args.runs {
+        if fz.step().is_some() {
+            report_new(&mut fz, &mut saved)?;
+        }
+        if i % 250 == 0 || i == args.runs {
+            let st = fz.stats();
+            let secs = started.elapsed().as_secs_f64().max(1e-9);
+            eprintln!(
+                "[fuzz] {i} runs: {} edges, corpus {}, {} crash(es), {:.0} runs/s",
+                st.edges,
+                st.corpus,
+                st.crashes,
+                i as f64 / secs
+            );
+        }
+    }
+    let n = fz.stats().crashes;
+    eprintln!(
+        "[fuzz] done: {n} distinct crash(es); reproducers in {}",
+        args.out.display()
+    );
+    Ok(ExitCode::from(if n > 0 { 4 } else { 0 }))
 }

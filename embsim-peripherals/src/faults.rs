@@ -172,6 +172,44 @@ impl FaultScript {
         })
     }
 
+    /// The TOML form (parses back to an equal script).
+    pub fn to_toml(&self) -> String {
+        use std::fmt::Write as _;
+        let mut s = String::new();
+        if let Some(seed) = self.seed {
+            let _ = writeln!(s, "seed = {seed}");
+        }
+        for f in &self.faults {
+            s.push_str("\n[[fault]]\n");
+            match f.kind {
+                FaultKind::Brownout => s.push_str("kind = \"brownout\"\n"),
+                FaultKind::BitFlip { address, bit } => {
+                    let _ = writeln!(
+                        s,
+                        "kind = \"bitflip\"\naddress = {address:#010x}\nbit = {bit}"
+                    );
+                }
+            }
+            match f.trigger {
+                Trigger::AtCycle(c) => {
+                    let _ = writeln!(s, "at_cycle = {c}");
+                }
+                Trigger::Flash(t) => {
+                    let on = match t.kind {
+                        FlashOpKind::Program => "flash_program",
+                        FlashOpKind::Erase => "flash_erase",
+                    };
+                    let _ = writeln!(
+                        s,
+                        "on = \"{on}\"\noccurrence = {}\nprogress = {:?}",
+                        t.occurrence, t.progress
+                    );
+                }
+            }
+        }
+        s
+    }
+
     /// Install the script on a reference-board machine: arm flash triggers
     /// and map a [`FaultInjector`] for cycle-triggered faults.
     pub fn install(&self, machine: &mut Machine, injector_base: u32) -> Result<(), FaultError> {
@@ -227,6 +265,13 @@ impl FaultInjector {
     /// Faults fired so far.
     pub fn fired(&self) -> u32 {
         self.fired
+    }
+
+    /// Replace the faults not fired yet with `pending` (any order).
+    pub fn replace_pending(&mut self, mut pending: Vec<(u64, FaultKind)>) {
+        pending.sort_by_key(|&(c, _)| c);
+        self.pending.truncate(self.next);
+        self.pending.extend(pending);
     }
 }
 
@@ -298,6 +343,17 @@ impl BusMaster for FaultInjector {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn toml_round_trip() {
+        let text = "seed = 7\n\
+                    [[fault]]\nkind = \"brownout\"\nat_cycle = 10\n\
+                    [[fault]]\nkind = \"bitflip\"\nat_cycle = 3\naddress = 0x20000010\nbit = 7\n\
+                    [[fault]]\nkind = \"brownout\"\non = \"flash_erase\"\noccurrence = 2\nprogress = 0.25\n";
+        let s = super::FaultScript::from_toml(text).expect("parse");
+        let again = super::FaultScript::from_toml(&s.to_toml()).expect("reparse");
+        assert_eq!(again, s);
+    }
+
     use super::*;
 
     #[test]
