@@ -1,7 +1,7 @@
 //! `embsim`: run bare-metal RV32IMC ELF firmware on the reference board.
 
 use clap::{Parser, Subcommand};
-use embsim_cli::{inputs, link, load_elf, run};
+use embsim_cli::{inputs, link, load_elf, profile, run};
 use embsim_core::{Machine, RunExit, SnapshotRing};
 use embsim_debug::Debugger;
 use embsim_peripherals::board::map::FAULT_BASE;
@@ -132,6 +132,17 @@ struct RunArgs {
     /// live --input-stream against wall-clock time.
     #[arg(long, default_value_t = 10_000_000)]
     cpu_hz: u64,
+    /// Profile the run: hot functions, instruction and branch coverage,
+    /// branches never exercised both ways (report on stderr).
+    #[arg(long, conflicts_with_all = ["gdb", "trace", "uart_socket", "uart_listen", "input_stream"])]
+    profile: bool,
+    /// Number of functions in the --profile report.
+    #[arg(long, default_value_t = 15, value_name = "N")]
+    profile_top: usize,
+    /// Write coverage as an LCOV tracefile (for genhtml, IDEs, CI). Line and
+    /// branch records need firmware built with -g.
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["gdb", "trace", "uart_socket", "uart_listen", "input_stream"])]
+    lcov: Option<PathBuf>,
     /// With --input-stream: run as fast as possible instead of pacing
     /// virtual time to wall-clock time at --cpu-hz.
     #[arg(long, requires = "input_stream")]
@@ -276,7 +287,10 @@ fn run_cmd(args: RunArgs) -> Result<ExitCode, Box<dyn std::error::Error>> {
     let started = std::time::Instant::now();
     let stderr = std::io::stderr();
     let mut lock = stderr.lock();
-    let report = if let Some(path) = &args.input_stream {
+    let mut profiler = (args.profile || args.lcov.is_some()).then(profile::Profiler::new);
+    let report = if let Some(p) = &mut profiler {
+        p.run(&mut machine, args.max_cycles)
+    } else if let Some(path) = &args.input_stream {
         let src: Box<dyn std::io::BufRead + Send> = if path.as_os_str() == "-" {
             Box::new(std::io::BufReader::new(std::io::stdin()))
         } else {
@@ -319,6 +333,27 @@ fn run_cmd(args: RunArgs) -> Result<ExitCode, Box<dyn std::error::Error>> {
     drop(lock);
     std::io::stdout().flush()?;
     let secs = started.elapsed().as_secs_f64();
+    if let Some(p) = &profiler {
+        let syms = profile::Symbols::from_elf(&image)?;
+        let lines = profile::LineTable::from_elf(&image)?;
+        let r = p.report(&syms, &lines);
+        if args.profile {
+            eprint!("{}", r.to_text(args.profile_top));
+        }
+        if let Some(path) = &args.lcov {
+            let name: String = args
+                .elf
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default()
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                .collect();
+            std::fs::write(path, r.to_lcov(&name))
+                .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+            eprintln!("[embsim] coverage written to {}", path.display());
+        }
+    }
     if let Some(path) = &args.record_inputs {
         let mut rec = machine
             .bus

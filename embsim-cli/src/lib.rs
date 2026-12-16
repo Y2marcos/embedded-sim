@@ -6,6 +6,7 @@
 pub mod elf;
 pub mod inputs;
 pub mod link;
+pub mod profile;
 pub mod runner;
 
 pub use elf::{load_elf, ElfError, LoadedImage};

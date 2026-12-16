@@ -17,6 +17,7 @@ embsim-core = { path = "embsim-core", version = "0.1.0", default-features = fals
 embsim-peripherals = { path = "embsim-peripherals", version = "0.1.0" }
 embsim-debug = { path = "embsim-debug", version = "0.1.0" }
 thiserror = { version = "2", default-features = false }
+gimli = { version = "0.32", default-features = false, features = ["read", "std"] }
 object = { version = "0.41", default-features = false, features = ["read_core", "elf", "std"] }
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }

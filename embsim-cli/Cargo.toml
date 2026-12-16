@@ -24,6 +24,7 @@ embsim-peripherals.workspace = true
 embsim-debug.workspace = true
 thiserror = { workspace = true, features = ["std"] }
 object.workspace = true
+gimli.workspace = true
 clap.workspace = true
 
 [lints]
